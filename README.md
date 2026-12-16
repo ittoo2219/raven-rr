@@ -46,7 +46,8 @@ On a frozen Unity HDRP benchmark (three 64-frame sequences with camera motion, l
 4096-spp path-traced reference), RAVEN RR v1.1 beats NRD RELAX on nearly every measure and beats NRD REBLUR on
 correctness (REBLUR's specular is 13–19% too dark there), while REBLUR flickers less. An optional display stabilizer pass
 (+0.03 ms) brings RAVEN RR's frame-to-frame flicker below REBLUR's at a small cost in accuracy. Details and the cases where
-RAVEN RR loses are in the [integration guide](docs/INTEGRATION_GUIDE.md), chapter 10.
+RAVEN RR loses are in the [integration guide](docs/INTEGRATION_GUIDE.md), chapter 10. NRD results use NRD v4.18 with its default settings
+on the same inputs.
 
 ## What is in this repository
 
@@ -110,10 +111,6 @@ The network was trained from scratch on procedurally generated scenes rendered w
 the textures in those scenes were generated with Krea 2 (Krea 2 Community License). The weights contain no part of
 Krea 2, and neither the generated textures nor Krea 2 are distributed here. RAVEN RR is not affiliated with or endorsed
 by Krea. The training code is not part of this preview.
-
-NVIDIA, NRD and DLSS are trademarks of NVIDIA Corporation. They are named here only to describe comparisons and
-input conventions; RAVEN RR is not affiliated with or endorsed by NVIDIA and contains no NVIDIA code. The NRD results
-were made with NRD v4.18 (default settings, RELAX and REBLUR) on the same inputs.
 
 ## License
 
