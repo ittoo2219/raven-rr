@@ -1,0 +1,11 @@
+RAVEN RR
+Copyright 2026 The RAVEN RR authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). This covers the source code and the model weights.
+
+Training data: some of the textures used to render the training scenes were generated with Krea 2 (Krea 2 Community
+License). The weights are a separate network trained from scratch on rendered images; they contain no part of Krea 2,
+and neither the generated textures nor Krea 2 are distributed here. RAVEN RR is not affiliated with or endorsed by Krea.
+
+The shaders are written in Slang (https://github.com/shader-slang/slang, Apache-2.0 WITH LLVM-exception). The Slang
+compiler is not included; the SPIR-V and DXIL were built with Slang 2026.23.1 and DXC 1.10.2611.

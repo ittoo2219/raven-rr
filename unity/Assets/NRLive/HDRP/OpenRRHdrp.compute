@@ -1,0 +1,413 @@
+// Open RR v1.1 HDRP Native Integration — Compute Passes
+// Resolution-independent (_FW x _FH full-res G-buffer -> 640 x 360 Open RR v1.1 + Stab v3).
+#pragma kernel GBuf
+#pragma kernel Pack
+#pragma kernel Stab
+#pragma kernel PrepIndirect
+
+#define OW 640
+#define OH 360
+#define NPIX (OW * OH)
+
+int _FW, _FH;
+
+// ---- 1. GBuf: decode HDRP GBuffer0..2 + hardware Depth at (_FW x _FH)
+Texture2D<float4> _GB0, _GB1, _GB2;
+Texture2D<float> _GBDepth;
+RWTexture2D<float4> _GNormalW, _GAlbedoW, _GSpecW;
+RWTexture2D<float> _AovMetalW;
+
+float3 DecodeHdrpNormalWS(float3 pack888)
+{
+    uint3 i = (uint3)(saturate(pack888) * 255.5);
+    uint hi = i.z >> 4;
+    uint lo = i.z & 15u;
+    float2 oct = (float2)(i.xy | uint2(lo << 8, hi << 8)) / 4095.0;
+    float2 f = oct * 2.0 - 1.0;
+    float3 n = float3(f.x, f.y, 1.0 - (f.x < 0 ? -f.x : f.x) - (f.y < 0 ? -f.y : f.y));
+    float t = max(-n.z, 0.0);
+    n.xy += float2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+    return normalize(n);
+}
+
+float3 FastSRGBToLinear3(float3 c)
+{
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+[numthreads(8, 8, 1)]
+void GBuf(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _FW || (int)id.y >= _FH) return;
+    const uint2 p = id.xy;
+    const float dev = _GBDepth[p];
+    const float4 gb0 = _GB0[p];
+    const float4 gb1 = _GB1[p];
+    const float4 gb2 = _GB2[p];
+    const bool hasGB = (dev > 0.0) && (gb0.a > 0.0 || dot(gb2.rgb, 1.0) > 0.0 || dot(gb1, 1.0) > 0.0);
+
+    float3 n01 = float3(0.5, 0.5, 1.0);
+    float smooth = 0.0;
+    float3 diffuseColor = float3(0.0, 0.0, 0.0);
+    float3 f0 = float3(0.0, 0.0, 0.0);
+    float metal = 0.0;
+    float matAO = 1.0;
+
+    if (hasGB)
+    {
+        n01 = DecodeHdrpNormalWS(gb1.rgb) * 0.5 + 0.5;
+        smooth = saturate(1.0 - gb1.a);
+        uint featureId = ((uint)round(saturate(gb2.a) * 255.0)) & 7u;
+        if (featureId == 4u || featureId == 5u)
+        {
+            float3 baseColor = max(gb0.rgb, 0.0);
+            uint packedB = (uint)round(saturate(gb2.b) * 255.0);
+            metal = (float)(packedB & 31u) / 31.0;
+            diffuseColor = baseColor * (1.0 - metal);
+            f0 = lerp(float3(0.04, 0.04, 0.04), baseColor, metal);
+            matAO = saturate(gb0.a);
+        }
+        else if (featureId >= 1u && featureId <= 3u)
+        {
+            diffuseColor = max(gb0.rgb, 0.0);
+            metal = 0.0;
+            f0 = float3(0.04, 0.04, 0.04);
+            matAO = saturate(gb2.r);
+        }
+        else
+        {
+            diffuseColor = max(gb0.rgb, 0.0);
+            f0 = FastSRGBToLinear3(saturate(gb2.rgb));
+            matAO = saturate(gb0.a);
+            float3 df = abs(f0 - 0.04);
+            float maxDf = max(df.r, max(df.g, df.b));
+            if (maxDf < 0.004)
+            {
+                metal = 0.0;
+                f0 = float3(0.04, 0.04, 0.04);
+            }
+            else
+            {
+                float d = max(diffuseColor.r, max(diffuseColor.g, diffuseColor.b));
+                float f = max(f0.r, max(f0.g, f0.b));
+                if (f >= 0.04)
+                {
+                    float s = f + d;
+                    float disc = max(s * s - 0.16 * d, 0.0);
+                    float u = saturate((s - sqrt(disc)) / 0.08);
+                    metal = 1.0 - u;
+                }
+                else
+                {
+                    metal = 1.0 - saturate(f / 0.04);
+                }
+            }
+        }
+    }
+
+    _GNormalW[p] = float4(n01, dev);
+    _GAlbedoW[p] = float4(diffuseColor, smooth);
+    _GSpecW[p] = float4(f0, matAO);
+    _AovMetalW[p] = metal;
+}
+
+// ---- 2. Pack: 18 Open RR input planes at 640 x 360 (exact NRTrace.raytrace pixel mapping)
+Texture2D<float4> _GNormal, _GAlbedo;
+Texture2D<float> _AovMetal;
+Texture2D<float4> _TDiffInd, _TDiffLe, _TGlossInd, _TGlossLe;
+Texture2D<float4> _HdrpMV;
+int _UseHdrpMv;
+// Moving objects (2026-12-11, Claude; OpenRRObjectMotion.shader): xyz = the point's position at the previous frame in the
+// previous camera's space, w = its view depth now (0 where no moving object was drawn). Used where w matches the G-buffer's
+// depth (the moving object is the visible surface); elsewhere the camera's motion, as before. Match: 2e-4 z + 0.5 mm (on the objects'
+// own pixels the two depths agree within 3e-5 z, HdrpTrackCheck 2026-12-11; 1 % let a surface 4 cm in front of a hidden object take
+// the object's motion).
+Texture2D<float4> _ObjMv;
+int _UseObjMv;
+RWStructuredBuffer<float> _Inp;
+float4x4 _W2C, _PrevFromCur;
+float4 _Cam;      // near, far, tan(fov_x / 2), tan(fov_y / 2)
+float4 _CamPrev;  // tan_x_prev, tan_y_prev, hasPrev, packClamp
+// Exposure-relative cut (2026-12-11, Claude): x = on, y = cap in HDRP's pre-exposed (display) units, z = trace exposure.
+// With x on, the 1spp sum is cut where it would exceed y on screen (trace units * live / trace exposure), so the
+// cut follows HDRP's live exposure instead of a fixed physical brightness (the tracer's own clamp is then off).
+float4 _ClampP;
+Texture2D<float4> _ExposureTexture;   // HDRP's global: live pre-exposure multiplier at (0, 0).x
+RWStructuredBuffer<float> _ClampDbg;  // [0] live exposure, [1] cap used (trace units); written by pixel 0
+// Test only (2026-12-11, Claude; the executor's guard test, AgentScripts/HdrpGuardCheck.cs): one bad 1 spp sample written
+// after the cut. x, y: the pixel of the 640 x 360 planes (row 0 at the top, as _Inp); z: the value (trace units, all 3
+// channels); w: 0 off (always, unless OpenRRIndirectPass.InjectSample asked for it), 1 diffuse, 2 glossy.
+float4 _InjectP;
+
+void Put(uint c, uint p, float x) { _Inp[c * NPIX + p] = x; }
+
+float3 ClampLum(float3 c, float maxLum)
+{
+    if (any(isnan(c) || isinf(c))) return 0;
+    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    return (maxLum > 0.0 && l > maxLum) ? c * (maxLum / l) : c;
+}
+
+[numthreads(8, 8, 1)]
+void Pack(uint3 id : SV_DispatchThreadID)
+{
+    const uint j = id.x, i = id.y;
+    if (j >= OW || i >= OH) return;
+    const uint p = i * OW + j;
+    const uint2 tt = uint2(j, OH - 1 - i);
+    // Exact match to NRTrace.raytrace:381: gpx = (px.x * FW / OW, px.y * FH / OH)
+    const uint2 gg = uint2((j * (uint)_FW) / OW, ((OH - 1 - i) * (uint)_FH) / OH);
+
+    precise float3 dl = max(_TDiffInd[tt].rgb + _TDiffLe[tt].rgb, 0);
+    precise float3 gl = max(_TGlossInd[tt].rgb + _TGlossLe[tt].rgb, 0);
+    // Guard against NaN/Inf and hue-preserving firefly clamp on 1-spp diffuse/glossy indirect
+    float packCap = _CamPrev.w > 0.0 ? _CamPrev.w : 25.0;
+    const float liveExp = max(_ExposureTexture.Load(int3(0, 0, 0)).x, 1e-7);
+    if (_ClampP.x > 0.5) packCap = _ClampP.y * _ClampP.z / liveExp;
+    if (p == 0) { _ClampDbg[0] = liveExp; _ClampDbg[1] = packCap; }
+    dl = ClampLum(dl, packCap);
+    gl = ClampLum(gl, packCap);
+    if (_InjectP.w > 0.5 && j == (uint)_InjectP.x && i == (uint)_InjectP.y)
+    {
+        if (_InjectP.w < 1.5) dl = _InjectP.zzz; else gl = _InjectP.zzz;
+    }
+
+    const float4 gn = _GNormal[gg];
+    const float4 ga = _GAlbedo[gg];
+    const float metal = saturate(_AovMetal[gg]);
+    const float3 alb = saturate(ga.rgb);
+    const float rough = saturate(1.0 - ga.a);
+    const float dev = gn.a;
+    const float geo = dev > 0.0 ? 1.0 : 0.0;
+
+    precise float3 nw = gn.rgb * 2.0 - 1.0;
+    precise float3 nc = mul((float3x3)_W2C, nw);
+    precise float len = sqrt(dot(nc, nc));
+    nc = nc / max(len, 1e-6) * geo;
+
+    const float near = _Cam.x, far = _Cam.y;
+    precise float den = near + dev * (far - near);
+    precise float z = dev > 0.0 ? (near * far) / den : 1e4;
+
+    float2 mv = 0;
+    if (_CamPrev.z > 0.5 && geo > 0.5)
+    {
+        if (_UseHdrpMv != 0)
+        {
+            float2 mvNdc = _HdrpMV[gg].xy;
+            // HDRP motion vector is curUV - prevUV (normalized 0..1); negate to get prev - cur in 640x360 top-down pixels
+            if (mvNdc.x < 1.5 && mvNdc.y < 1.5)
+                mv = float2(-mvNdc.x * OW, mvNdc.y * OH);
+        }
+        else
+        {
+            precise float u = (float)gg.x + 0.5;
+            precise float v = (float)_FH - 0.5 - (float)gg.y;
+            precise float3 pc = float3((u / _FW * 2.0 - 1.0) * _Cam.z * z, (1.0 - v / _FH * 2.0) * _Cam.w * z, -z);
+            precise float3 pp = mul(_PrevFromCur, float4(pc, 1.0)).xyz;
+            if (_UseObjMv != 0)
+            {
+                const float4 om = _ObjMv[gg];
+                if (om.w > 0.0 && abs(om.w - z) <= 2e-4 * z + 5e-4) pp = om.xyz;
+            }
+            if (-pp.z > 1e-4)
+            {
+                precise float pu = (pp.x / (-pp.z * _CamPrev.x) * 0.5 + 0.5) * _FW;
+                precise float pv = (0.5 - pp.y / (-pp.z * _CamPrev.y) * 0.5) * _FH;
+                mv = float2((pu - u) * ((float)OW / _FW), (pv - v) * ((float)OH / _FH));
+            }
+        }
+    }
+    if (any(isnan(mv) || isinf(mv))) mv = 0;
+
+    Put(0, p, dl.r); Put(1, p, dl.g); Put(2, p, dl.b);
+    Put(3, p, gl.r); Put(4, p, gl.g); Put(5, p, gl.b);
+    Put(6, p, alb.r); Put(7, p, alb.g); Put(8, p, alb.b);
+    Put(9, p, rough); Put(10, p, metal);
+    Put(11, p, nc.x); Put(12, p, nc.y); Put(13, p, nc.z);
+    Put(14, p, z); Put(15, p, geo);
+    Put(16, p, mv.x); Put(17, p, mv.y);
+}
+
+// ---- 3. Stab v3 (stationary SNR-CUSUM + chronic a_ema + moving S1m/M5s)
+StructuredBuffer<float> _InpR, _ExpR, _OutR;
+Texture2D<float4> _StabPD, _StabPS, _StabPAux, _StabPAEma;
+RWTexture2D<float4> _StabDW, _StabSW, _StabAuxW, _StabAEmaW;
+int _StabHas;
+float4 _StabP;   // gamma, wmin, alo, ahi
+float4 _StabM;   // mvlo, mvhi, lightKick, coldStart
+float4 _StabL;   // limD, limS, limAmax, limEps
+float4 _StabS;   // stillTrendOn, stillWmin, stillLim, snrLo
+float4 _StabS2;  // snrHi, absLo, betaTr, betaAb
+
+float Smooth01(float t) { t = saturate(t); return t * t * (3.0 - 2.0 * t); }
+
+[numthreads(8, 8, 1)]
+void Stab(uint3 id : SV_DispatchThreadID)
+{
+    const uint j = id.x, i = id.y;
+    if (j >= OW || i >= OH) return;
+    const uint p = i * OW + j;
+    const float3 od = max(float3(_ExpR[0 * NPIX + p], _ExpR[1 * NPIX + p], _ExpR[2 * NPIX + p]), 0);
+    const float3 os = max(float3(_ExpR[3 * NPIX + p], _ExpR[4 * NPIX + p], _ExpR[5 * NPIX + p]), 0);
+    const float adCur = _OutR[6 * NPIX + p], asCur = _OutR[7 * NPIX + p];
+    if (_StabHas == 0)
+    {
+        _StabDW[uint2(j, i)] = float4(od, 1);
+        _StabSW[uint2(j, i)] = float4(os, 1);
+        _StabAuxW[uint2(j, i)] = float4(0, 0, 0.08, 0.08);
+        _StabAEmaW[uint2(j, i)] = float4(max(adCur, 0.05), max(asCur, 0.05), 0, 0);
+        return;
+    }
+
+    float3 m1d = 0, m2d = 0, m1s = 0, m2s = 0;
+    for (int di = -2; di <= 2; di++)
+    {
+        const uint ii = (uint)clamp((int)i + di, 0, OH - 1);
+        for (int dj = -2; dj <= 2; dj++)
+        {
+            const uint q = ii * OW + (uint)clamp((int)j + dj, 0, OW - 1);
+            const float3 xd = max(float3(_ExpR[0 * NPIX + q], _ExpR[1 * NPIX + q], _ExpR[2 * NPIX + q]), 0);
+            const float3 xs = max(float3(_ExpR[3 * NPIX + q], _ExpR[4 * NPIX + q], _ExpR[5 * NPIX + q]), 0);
+            m1d += xd; m2d += xd * xd;
+            m1s += xs; m2s += xs * xs;
+        }
+    }
+    m1d *= 0.04; m2d *= 0.04; m1s *= 0.04; m2s *= 0.04;
+    const float3 sgd = sqrt(max(m2d - m1d * m1d, 0));
+    const float3 sgs = sqrt(max(m2s - m1s * m1s, 0));
+
+    const float2 mv = float2(_InpR[16 * NPIX + p], _InpR[17 * NPIX + p]);
+    const float px = (float)j + mv.x, py = (float)i + mv.y;
+    const int x0 = (int)floor(px), y0 = (int)floor(py);
+    const float fx = px - x0, fy = py - y0;
+    float4 hd = 0, hs = 0, haux = 0, haema = 0;
+    float wOk = 0;
+    for (int k = 0; k < 4; k++)
+    {
+        const int x = x0 + (k & 1), y = y0 + (k >> 1);
+        const float wk = ((k & 1) ? fx : 1.0 - fx) * ((k >> 1) ? fy : 1.0 - fy);
+        if (x < 0 || x >= OW || y < 0 || y >= OH) continue;
+        const uint2 t = uint2(x, y);
+        hd += wk * _StabPD[t];
+        hs += wk * _StabPS[t];
+        haux += wk * _StabPAux[t];
+        haema += wk * _StabPAEma[t];
+        wOk += wk;
+    }
+    if (wOk < 0.999) { haux = float4(0, 0, 0.08, 0.08); haema = float4(max(adCur, 0.05), max(asCur, 0.05), 0, 0); }
+    const float v = _OutR[8 * NPIX + p];
+    const float gamma = _StabP.x, wmin = _StabP.y;
+    const float mvLen = length(mv);
+    const bool inBounds = x0 >= 0 && y0 >= 0 && x0 + 1 <= OW - 1 && y0 + 1 <= OH - 1;
+    const bool lightKick = _StabM.z > 0.5;
+    const bool coldStart = _StabM.w > 0.5;
+    const float mvStill = (v > 0.5 && inBounds) ? (1.0 - Smooth01((mvLen - 0.02) / 0.23)) : 0.0;
+    const float still = (_StabS.x > 0.5 && !lightKick) ? mvStill : 0.0;
+
+    const float ldO = max(dot(od, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    const float ldH = max(dot(hd.rgb, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    const float lsO = max(dot(os, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    const float lsH = max(dot(hs.rgb, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    const float rd = clamp(log((ldO + 0.02) / (ldH + 0.02)), -2.0, 2.0);
+    const float rs = clamp(log((lsO + 0.02) / (lsH + 0.02)), -2.0, 2.0);
+
+    float trd = lerp(haux.x, rd, _StabS2.z);
+    float trs = lerp(haux.y, rs, _StabS2.z);
+    const float snrd = abs(trd) / (max(haux.z, 0.0) + 0.05);
+    const float snrs = abs(trs) / (max(haux.w, 0.0) + 0.05);
+    const float snrSpan = max(_StabS2.x - _StabS.w, 1e-4);
+    const float cusumD = Smooth01((snrd - _StabS.w) / snrSpan) * Smooth01((abs(trd) - _StabS2.y) / 0.18);
+    const float cusumS = Smooth01((snrs - _StabS.w) / snrSpan) * Smooth01((abs(trs) - _StabS2.y) / 0.18);
+
+    const float adEx = adCur - max(haema.x * 4.5, 0.25);
+    const float asEx = asCur - max(haema.y * 4.5, 0.25);
+    const float aSpikeD = Smooth01((adEx - 0.35) / 0.30) * Smooth01((abs(rd) - 0.40) / 0.30);
+    const float aSpikeS = Smooth01((asEx - 0.35) / 0.30) * Smooth01((abs(rs) - 0.40) / 0.30);
+
+    const float respd = max(cusumD, aSpikeD);
+    const float resps = max(cusumS, aSpikeS);
+
+    float abd = lightKick ? haux.z : lerp(haux.z, abs(rd), _StabS2.w * (1.0 - respd));
+    float abs_ = lightKick ? haux.w : lerp(haux.w, abs(rs), _StabS2.w * (1.0 - resps));
+    float aemad = lightKick ? haema.x : lerp(haema.x, adCur, 0.03 * (1.0 - respd));
+    float aemas = lightKick ? haema.y : lerp(haema.y, asCur, 0.03 * (1.0 - resps));
+    if (coldStart)
+    {
+        trd = 0; trs = 0;
+        abd = 0.08; abs_ = 0.08;
+        aemad = lerp(haema.x, adCur, 0.25);
+        aemas = lerp(haema.y, asCur, 0.25);
+    }
+    trd *= still; trs *= still;
+    abd = lerp(0.08, abd, mvStill);
+    abs_ = lerp(0.08, abs_, mvStill);
+    aemad = lerp(max(adCur, 0.05), aemad, mvStill);
+    aemas = lerp(max(asCur, 0.05), aemas, mvStill);
+
+    const float wminEff = lerp(wmin, _StabS.y, still);
+    const float maxN = 1.0 / max(wminEff, 1e-4);
+    float ndCnt = min(lerp(hd.a * v + 1.0, 1.0, still * Smooth01((respd - 0.15) / 0.35)), maxN);
+    float nsCnt = min(lerp(max(hs.a, 1.0) * v + 1.0, 1.0, still * Smooth01((resps - 0.15) / 0.35)), maxN);
+    const float3 boxD = clamp(hd.rgb, m1d - gamma * sgd, m1d + gamma * sgd);
+    const float3 boxS = clamp(hs.rgb, m1s - gamma * sgs, m1s + gamma * sgs);
+    const float3 cd = lerp(boxD, hd.rgb, still);
+    const float3 cs = lerp(boxS, hs.rgb, still);
+    const float rawAd = Smooth01((adCur - _StabP.z) / (_StabP.w - _StabP.z));
+    const float rawAs = Smooth01((asCur - _StabP.z) / (_StabP.w - _StabP.z));
+    const float m = Smooth01((mvLen - _StabM.x) / (_StabM.y - _StabM.x));
+    const float effAd = lerp(rawAd, respd, still);
+    const float effAs = lerp(rawAs, resps, still);
+    float wd = max(1.0 / max(ndCnt, 1.0), max(effAd, m));
+    float ws = max(1.0 / max(nsCnt, 1.0), max(effAs, m));
+    float3 sd = lerp(cd, od, wd);
+    float3 ss = lerp(cs, os, ws);
+    if (v > 0.5 && inBounds)
+    {
+        const float stillMatD = still * Smooth01((ndCnt - 8.0) / 16.0);
+        const float stillMatS = still * Smooth01((nsCnt - 8.0) / 16.0);
+        const float limD = lerp(_StabL.x, _StabS.z, stillMatD);
+        const float limS = lerp(_StabL.y, _StabS.z, stillMatS);
+        const bool okD = stillMatD > 0.5 ? (respd < 0.25) : (adCur < _StabL.z);
+        const bool okS = stillMatS > 0.5 ? (resps < 0.25) : (asCur < _StabL.z);
+        if (limD > 0 && okD) { float3 d = max(hd.rgb * limD + _StabL.w, 0); sd = clamp(sd, hd.rgb - d, hd.rgb + d); }
+        if (limS > 0 && okS) { float3 d = max(hs.rgb * limS + _StabL.w, 0); ss = clamp(ss, hs.rgb - d, hs.rgb + d); }
+    }
+    _StabDW[uint2(j, i)] = float4(sd, ndCnt);
+    _StabSW[uint2(j, i)] = float4(ss, nsCnt);
+    _StabAuxW[uint2(j, i)] = float4(trd, trs, abd, abs_);
+    _StabAEmaW[uint2(j, i)] = float4(aemad, aemas, 0, 0);
+}
+
+// ---- 4. PrepIndirect: packs final 640 x 360 diffuse/specular indirect (bottom-up for composite shader)
+Texture2D<float4> _StabRD, _StabRS;
+RWTexture2D<float4> _LoDW, _LoSW;
+int _Stab, _ShowRaw1Spp;
+
+[numthreads(8, 8, 1)]
+void PrepIndirect(uint3 id : SV_DispatchThreadID)
+{
+    const uint j = id.x, i = id.y;
+    if (j >= OW || i >= OH) return;
+    const uint p = i * OW + j;
+    const uint2 tt = uint2(j, OH - 1 - i);
+    const float geo = _InpR[15 * NPIX + p];
+    float3 ld, ls;
+    if (_ShowRaw1Spp != 0)
+    {
+        ld = float3(_InpR[0 * NPIX + p], _InpR[1 * NPIX + p], _InpR[2 * NPIX + p]);
+        ls = float3(_InpR[3 * NPIX + p], _InpR[4 * NPIX + p], _InpR[5 * NPIX + p]);
+    }
+    else if (_Stab != 0)
+    {
+        ld = _StabRD[uint2(j, i)].rgb;
+        ls = _StabRS[uint2(j, i)].rgb;
+    }
+    else
+    {
+        ld = float3(_ExpR[0 * NPIX + p], _ExpR[1 * NPIX + p], _ExpR[2 * NPIX + p]);
+        ls = float3(_ExpR[3 * NPIX + p], _ExpR[4 * NPIX + p], _ExpR[5 * NPIX + p]);
+    }
+    _LoDW[tt] = float4(max(ld, 0), geo);
+    _LoSW[tt] = float4(max(ls, 0), geo);
+}

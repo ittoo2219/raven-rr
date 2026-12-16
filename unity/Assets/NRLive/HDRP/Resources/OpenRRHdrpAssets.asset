@@ -1,0 +1,20 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 17e71be95512d0e4290d8b19a43058ad, type: 3}
+  m_Name: OpenRRHdrpAssets
+  m_EditorClassIdentifier: Assembly-CSharp::OpenRRHdrpAssets
+  compute: {fileID: 7200000, guid: 6628ed742891dd24fa7c1c5244817dcb, type: 3}
+  composite: {fileID: 4800000, guid: c3e54894fd80a764e986e3168d7e1f16, type: 3}
+  objectMotion: {fileID: 4800000, guid: eeeda3f332dc1724eb7d50a38e9a88c0, type: 3}
+  trace: {fileID: 4807578003741378534, guid: a635c9f6bfdcc4b4e9e46910ab435618, type: 3}
+  traceExt: {fileID: 4807578003741378534, guid: e32061ac28a6e0f41a3ae23ce95f1974, type: 3}
+  proxy: {fileID: 4800000, guid: 4c4a9fc2955cafa43b833c309836cafa, type: 3}

@@ -1,0 +1,42 @@
+inc.convs.0.weight 8 24 3 3 0 0
+inc.convs.0.bias 8 6912 3456
+down.0.0.weight 16 8 3 3 6944 3472
+down.0.0.bias 16 11552 5776
+down.0.2.convs.0.weight 16 16 3 3 11616 5808
+down.0.2.convs.0.bias 16 20832 10416
+down.0.2.convs.1.weight 16 16 3 3 20896 10448
+down.0.2.convs.1.bias 16 30112 15056
+down.1.0.weight 32 16 3 3 30176 15088
+down.1.0.bias 32 48608 24304
+down.1.2.convs.0.weight 32 32 3 3 48736 24368
+down.1.2.convs.0.bias 32 85600 42800
+down.1.2.convs.1.weight 32 32 3 3 85728 42864
+down.1.2.convs.1.bias 32 122592 61296
+down.2.0.weight 64 32 3 3 122720 61360
+down.2.0.bias 64 196448 98224
+down.2.2.convs.0.weight 64 64 3 3 196704 98352
+down.2.2.convs.0.bias 64 344160 172080
+down.2.2.convs.1.weight 64 64 3 3 344416 172208
+down.2.2.convs.1.bias 64 491872 245936
+down.3.0.weight 128 64 3 3 492128 246064
+down.3.0.bias 128 787040 393520
+down.3.2.convs.0.weight 128 128 3 3 787552 393776
+down.3.2.convs.0.bias 128 1377376 688688
+down.3.2.convs.1.weight 128 128 3 3 1377888 688944
+down.3.2.convs.1.bias 128 1967712 983856
+up.0.convs.0.weight 64 192 3 3 1968224 984112
+up.0.convs.0.bias 64 2410592 1205296
+up.0.convs.1.weight 64 64 3 3 2410848 1205424
+up.0.convs.1.bias 64 2558304 1279152
+up.1.convs.0.weight 32 96 3 3 2558560 1279280
+up.1.convs.0.bias 32 2669152 1334576
+up.1.convs.1.weight 32 32 3 3 2669280 1334640
+up.1.convs.1.bias 32 2706144 1353072
+up.2.convs.0.weight 16 48 3 3 2706272 1353136
+up.2.convs.0.bias 16 2733920 1366960
+up.2.convs.1.weight 16 16 3 3 2733984 1366992
+up.2.convs.1.bias 16 2743200 1371600
+up.3.convs.0.weight 16 24 3 3 2743264 1371632
+up.3.convs.0.bias 16 2757088 1378544
+head.weight 8 16 1 1 2757152 1378576
+head.bias 8 2757664 1378832
