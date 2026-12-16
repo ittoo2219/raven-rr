@@ -33,7 +33,15 @@ and log messages still use that name.
 | Network only | 0.31 ms | 0.98 ms | 1.02 ms |
 | GPU memory owned by RAVEN RR | 62 MB | not measured | 63 MB |
 
-- AMD RX 9060: being checked (results will be added here). Intel Arc: not verified.
+| AMD RX 9060 XT | Vulkan, matrix units | D3D12, plain compute |
+|---|---|---|
+| Whole frame (all passes + network) | **1.19 ms** | 3.38 ms |
+| Network only | 0.47 ms | 2.66 ms |
+| GPU memory owned by RAVEN RR | 62 MB | 63 MB |
+
+- AMD RX 9060 XT (driver 32.0.32029.2010): the GPU check passed on both D3D12 and Vulkan with the automatic choices and
+  no manual fixes (64 frames, worst error against the PyTorch model 0.0019 on D3D12 and 0.00022 on Vulkan, limit
+  0.005). The plain-compute network is slow on this GPU; use Vulkan there. Intel Arc: not verified.
 - The matrix-unit version uses `VK_KHR_cooperative_matrix` (fp16 inputs, fp32 accumulation). The runners query the
   device and pick the fastest version it can run; GPUs without matrix units get the plain compute version (fp16, or
   fp32 on GPUs without native 16-bit shader operations). `--probe` prints what the device offers and what was chosen.
@@ -87,8 +95,8 @@ on the same inputs.
 - Vulkan 1.3 (matrix-unit version: `VK_KHR_cooperative_matrix` with a 16×16×16 fp16 shape and subgroup size 32,
   fixed through subgroup size control where the default differs), or D3D12 with shader model 6.2.
   fp16 is used where the device has native 16-bit shader operations, fp32 otherwise.
-- Verified: NVIDIA RTX 5070 / 5070 Ti; software implementations (WARP, lavapipe) for correctness.
-  AMD RX 9060: being checked. Intel: not verified.
+- Verified: NVIDIA RTX 5070 / 5070 Ti, AMD RX 9060 XT; software implementations (WARP, lavapipe) for correctness.
+  Intel: not verified.
 
 ## Known limits (v1.1)
 
