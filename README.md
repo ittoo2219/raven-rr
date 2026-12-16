@@ -1,4 +1,12 @@
-# RAVEN RR — Real-time Any-Vendor Efficient Neural Ray Reconstruction (v1.1 preview)
+# RAVEN RR
+
+**Real-time Any-Vendor Efficient Neural Ray Reconstruction** — v1.1 preview
+
+`Apache-2.0` · `Vulkan 1.3 / D3D12` · `pure compute shaders` · `Unity HDRP plugin` · `0.69 ms on an RTX 5070 at 640×360`
+
+![The same 1 spp input denoised by NRD REBLUR and by RAVEN RR, next to the input and a converged reference](docs/media/compare_still.jpg)
+
+<sub>Camera still, so this shows accuracy and noise, not RAVEN RR's main strength (light changes; see Quality below). With the camera still, REBLUR flickers less.</sub>
 
 RAVEN RR turns a **1-sample-per-pixel ray-traced image** into **clean indirect lighting** in real time, on any GPU vendor,
 with a small neural network that needs **no per-scene training**. It is meant as an open, lightweight alternative to
@@ -7,14 +15,15 @@ vendor-locked ray reconstruction, for engines that ray-trace diffuse and specula
 RAVEN RR was developed under the working name *Open RR*. Code identifiers (`OpenRR*`, `NRRR_*`), folder names
 and log messages still use that name.
 
-- **Inputs** (per frame, the same kind of inputs NRD and DLSS Ray Reconstruction take): 1 spp diffuse and specular
-  radiance (demodulated), normals, roughness, depth, motion vectors, albedo and specular reflectance.
-- **Output**: denoised, demodulated diffuse and specular indirect radiance. Compositing with direct light and albedo
-  stays in the engine.
-- **Zero-shot**: trained on procedural scenes; it is not retrained per game or per scene.
-- **Pure compute shaders** (Slang → SPIR-V / DXIL). No ONNX, no CUDA, no vendor SDK.
-- **Preview**: it works and is measured, but the model and the interfaces may still change. Known limits are listed
-  below and in the integration guide.
+| | |
+|---|---|
+| **In** | 1 spp diffuse and specular radiance (demodulated), normals, roughness, depth, motion vectors, albedo and specular reflectance — the same kind of inputs NRD and DLSS Ray Reconstruction take |
+| **Out** | Denoised, demodulated diffuse and specular indirect radiance. Compositing with direct light and albedo stays in the engine |
+| **Training** | Zero-shot: trained once on procedural scenes, not retrained per game or per scene |
+| **Runs on** | Slang → SPIR-V / DXIL. No ONNX, no CUDA, no vendor SDK |
+| **Status** | Preview: it works and is measured, but the model and the interfaces may still change |
+
+![One frame of RAVEN RR: engine input, exposure, five edge-aware filter passes, assemble with history, the network, blend; GPU time drawn to scale](docs/media/pipeline.png)
 
 ## Performance (640×360, the network runs at half of a 720p internal resolution)
 
