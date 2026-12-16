@@ -76,8 +76,8 @@ These points are newer than the rest of this guide and than the Japanese version
   (fp32), against 1.02 ms on D3D12. Fallback, if a GPU fails with these tiles: PX 1 with `nn_conv_nosmem.slang`, a
   kernel without shared memory (1.62 ms on the 5070; `build_spv.py` uses it for any PX 1 layer on Vulkan). Not yet
   run on another vendor's GPU.
-- **Hardware verified so far**: NVIDIA RTX 5070 / 5070 Ti. WARP and lavapipe (software) for correctness. AMD: a test on
-  an RX 9060 is planned. Intel: not verified.
+- **Hardware verified so far**: NVIDIA RTX 5070 / 5070 Ti, AMD RX 9060 XT (the GPU check passed on D3D12 and Vulkan with
+  no manual fixes). WARP and lavapipe (software) for correctness. Intel: not verified.
 
 ---
 
@@ -799,7 +799,8 @@ Decisions for fixes in v1.2 are made on U4, U5 and the Blender selection data, n
     the model size set by the speed budget (unverified). Not yet separated.
 
 **Other limits (unchanged from v1.0)**
-- Resolutions other than 640×360, and speed on real AMD and Intel hardware, are not verified.
+- Resolutions other than 640×360, and Intel hardware, are not verified. On the AMD RX 9060 XT a frame takes 1.19 ms with
+  Vulkan matrix units and 3.38 ms with D3D12 plain compute (its network alone 2.66 ms), so use Vulkan on AMD for now.
 - Indirect light in dark rooms: clamping overly bright 1spp samples (chapter 2, recommended) removes the indirect light
   carried by rare bright paths. The darker the room, the larger the loss
   (Unity HDRP Room 3: visible diffuse 0.42 to 0.69 times the reference). To fix it, reduce the sample noise itself
