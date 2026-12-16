@@ -111,6 +111,10 @@ the textures in those scenes were generated with Krea 2 (Krea 2 Community Licens
 Krea 2, and neither the generated textures nor Krea 2 are distributed here. RAVEN RR is not affiliated with or endorsed
 by Krea. The training code is not part of this preview.
 
+NVIDIA, NRD and DLSS are trademarks of NVIDIA Corporation. They are named here only to describe comparisons and
+input conventions; RAVEN RR is not affiliated with or endorsed by NVIDIA and contains no NVIDIA code. The NRD results
+were made with NRD v4.18 (default settings, RELAX and REBLUR) on the same inputs.
+
 ## License
 
 Apache-2.0, for the code and the model weights ([LICENSE](LICENSE), [NOTICE](NOTICE)). The Slang compiler is not
