@@ -146,6 +146,9 @@ def main():
         for i in range(P2_STEPS):
             for vn, defs in variants.items():
                 bad += 0 if compile_one(SRC, "p2_atrous", out_dir / f"p2_atrous_s{i}_{vn}.{ext}", defs + [f"-DP2_STEP={i}"], True) else 1
+        if dxil:   # 2026-12-18: the start-up self-test of fp16 root UAVs (d3d12_host.h SelfTest16), D3D12 only
+            for e in ("st16_write", "st16_rmw", "st16_read"):
+                bad += 0 if compile_one(HERE / "selftest16.slang", e, out_dir / f"{e}.{ext}", [], True) else 1
     if do_nn:
         layers = nn_layers(not dxil)
         builds = [("f16", nn_extra), ("f32", " -DTF32=1" + nn_extra)]

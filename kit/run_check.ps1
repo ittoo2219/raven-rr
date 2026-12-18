@@ -32,7 +32,7 @@ function Run-Step([string]$name, [string]$exe, [string[]]$a, [int]$timeoutSec = 
     Remove-Item "$out.o", "$out.e" -ErrorAction SilentlyContinue
     $txt = Hide-Private ("args: " + ($a -join ' ') + "`r`n" + $txt + "`r`nexit: $rc, $sec s`r`n")
     [IO.File]::WriteAllText($out, $txt)
-    $key = ($txt -split "`r?`n") | Where-Object { $_ -match 'device offers|D3D12 adapter|D3D12 device:|variant: auto|network: auto|^using:|^network:|closed loop: (PASS|FAIL)|worst O rel L1|^  total |^  network |^Error|ERROR|failed|lost|removed' }
+    $key = ($txt -split "`r?`n") | Where-Object { $_ -match 'device offers|D3D12 adapter|self-test|D3D12 device:|variant: auto|network: auto|^using:|^network:|closed loop: (PASS|FAIL)|worst O rel L1|^  total |^  network |^Error|ERROR|failed|lost|removed' }
     $summary.Add("[$name] exit $rc, $sec s")
     foreach ($l in $key) { $summary.Add("  " + $l.Trim()) }
     if ($rc -eq 0) { Write-Host "  OK ($sec s)" -ForegroundColor Green } else { Write-Host "  exit $rc ($sec s) - continuing" -ForegroundColor Yellow }

@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     fs::path ref = "ref";
     fs::path dxil = fs::path(__FILE__).parent_path() / "_build" / "dxil";
 #endif
-    bool check = false, allowGpu = false, debug = false, gbv = false, loop = false, splitP2 = false, nnAlias = false, rootUav = false, probe = false;
+    bool check = false, allowGpu = false, debug = false, gbv = false, loop = false, splitP2 = false, nnAlias = false, rootUav = false, probe = false, selfTest = true;
     int timeSets = 0, timePer = 25, timeFrame = 2, loopFrames = 64;
     std::string timeScene = "10048";
     for (int i = 1; i < argc; i++) {
@@ -73,7 +73,8 @@ int main(int argc, char** argv) {
         else if (a == "--time-per") timePer = std::atoi(argv[++i]);
         else if (a == "--time-split-p2") splitP2 = true;
         else if (a == "--nn-alias") nnAlias = true;
-        else if (a == "--root-uav") rootUav = true;   // 4-5: the passes' UAVs as root descriptors (no heap), as in the Unity plugin
+        else if (a == "--root-uav") rootUav = true;
+        else if (a == "--no-selftest") selfTest = false;   // 2026-12-18: skip the fp16 root UAV self-test (d3d12_host.h SelfTest16)   // 4-5: the passes' UAVs as root descriptors (no heap), as in the Unity plugin
         else if (a == "--time-scene") timeScene = argv[++i];
         else if (a == "--time-frame") timeFrame = std::atoi(argv[++i]);
         else if (a == "--json") jsonOut = argv[++i];
@@ -203,6 +204,7 @@ int main(int argc, char** argv) {
     CHECK(feature(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof o1));
     const std::string layersPath = debugOn ? layersModule() : "off";
     if (sm.HighestShaderModel < (D3D_SHADER_MODEL)0x62) Die("shader model 6.2 needed");
+    const bool variantAuto = variant == "auto";
     if (variant == "auto") {   // release kit: fp16 where 4-3 / 4-4 put it when the adapter has native 16-bit ops, else everything fp32
         variant = o4.Native16BitShaderOpsSupported ? "prod" : "x32";
         std::printf("variant: auto -> %s\n", variant.c_str());
@@ -224,6 +226,16 @@ int main(int argc, char** argv) {
     v.ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     { UINT64 f; CHECK(v.q->GetTimestampFrequency(&f)); v.tsFreq = (double)f; }
     v.Drain();
+    // 2026-12-18: prod with root UAVs (as in the Unity plugin) only after the self-test of fp16 root UAVs passes; auto falls
+    // back to x32 when it fails, an explicit prod stays (with a warning), so the diagnosis can still reproduce the fault
+    if (selfTest && rootUav && variant == "prod") {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string st = SelfTest16(v, dxil);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (st.empty()) std::printf("self-test fp16 root UAVs: ok (%.0f ms)\n", ms);
+        else if (variantAuto) { variant = "x32"; std::printf("self-test fp16 root UAVs: FAILED (%s) -> variant x32\n", st.c_str()); }
+        else std::printf("self-test fp16 root UAVs: FAILED (%s); variant prod kept as asked (--variant prod)\n", st.c_str());
+    }
     std::printf("using: %s, variant %s\n", v.name.c_str(), variant.c_str());
 
     // ---------------------------------------------------------------- the runs (pass_host.h Drive)

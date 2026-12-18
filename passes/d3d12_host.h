@@ -196,6 +196,60 @@ static ComPtr<ID3D12PipelineState> MakePso(Dx& v, ID3D12RootSignature* root, con
     return p;
 }
 
+// RAVEN RR release (2026-12-18): the start-up self-test of fp16 (2-byte) structured buffers bound as root UAVs, the binding
+// of the prod variant in the Unity plugin. A driver that handled 2-byte root UAVs wrongly would give wrong output with no
+// error, so this is checked once at start-up instead of trusted. selftest16.slang's three entries run once
+// on v's own queue (128 KB + 512 KB, freed after); the 2 N results are compared bit for bit with the CPU. Returns "" when
+// every value is right, else what was wrong (the caller then runs x32). Missing DXIL counts as a failure.
+// RAVEN_SELFTEST_FORCE_FAIL=1 in the environment reports a failure on purpose (to test the fallback on a GPU that passes).
+static std::string SelfTest16(Dx& v, const fs::path& dxilDir) {
+    constexpr uint32_t N = 65536;
+    for (const char* e : {"st16_write", "st16_rmw", "st16_read"})
+        if (!fs::exists(dxilDir / (std::string(e) + ".dxil"))) return std::string("missing ") + e + ".dxil";
+    D3D12_ROOT_PARAMETER rp[2]{};
+    for (int k = 0; k < 2; k++) { rp[k].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; rp[k].Descriptor = {(UINT)k, 0}; }
+    D3D12_ROOT_SIGNATURE_DESC rsd{2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    auto root = MakeRoot(v, rsd);
+    auto pw = MakePso(v, root.Get(), dxilDir / "st16_write.dxil");
+    auto pm = MakePso(v, root.Get(), dxilDir / "st16_rmw.dxil");
+    auto pr = MakePso(v, root.Get(), dxilDir / "st16_read.dxil");
+    DBuf h = v.Make((uint64_t)N * 2, "selftest"), f = v.Make((uint64_t)N * 8, "selftest");
+    {   // NaN everywhere first, so that a value never written cannot pass
+        std::vector<uint8_t> nan((size_t)N * 8, 0xff);
+        v.Upload(f, nan.data(), nan.size());
+        v.Upload(h, nan.data(), (size_t)N * 2);
+    }
+    v.Begin();
+    v.Use(h.r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); v.Use(f.r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); v.Flush();
+    v.cl->SetComputeRootSignature(root.Get());
+    v.cl->SetComputeRootUnorderedAccessView(0, v.VA(h));
+    v.cl->SetComputeRootUnorderedAccessView(1, v.VA(f));
+    v.cl->SetPipelineState(pw.Get()); v.cl->Dispatch(N / 4 / 64, 1, 1); v.Barrier();
+    v.cl->SetPipelineState(pm.Get()); v.cl->Dispatch(N / 64, 1, 1); v.Barrier();
+    v.cl->SetPipelineState(pr.Get()); v.cl->Dispatch(N / 64, 1, 1);
+    v.Submit();
+    const std::vector<float> got = v.DownloadF(f);
+    for (ID3D12Resource* r : {h.r, f.r}) {   // free the two buffers (not part of the VRAM of the frames)
+        v.byPtr.erase(r);
+        v.res.erase(std::remove_if(v.res.begin(), v.res.end(), [r](const std::unique_ptr<Dx::Res>& x) { return x->r.Get() == r; }), v.res.end());
+    }
+    auto V = [](uint32_t i) { return (float)((i * 37u) & 1023u) * 0.125f - 50.0f; };
+    std::vector<float> want(N);
+    for (uint32_t i = 0; i < N; i++) want[i] = V(i) * 0.5f + V(i ^ 1u) * 0.25f;   // exact in fp16 (multiples of 1/32, |x| < 60)
+    uint32_t bad = 0, first = UINT32_MAX;
+    for (uint32_t i = 0; i < 2 * N; i++) {
+        const float w = i < N ? want[i] : want[(uint32_t)(((uint64_t)(i - N) * 7919u) % N)];
+        if (std::memcmp(&got[i], &w, 4) != 0) { if (!bad++) first = i; }
+    }
+    const char* force = std::getenv("RAVEN_SELFTEST_FORCE_FAIL");
+    if (force && *force == '1' && !bad) return "forced failure (RAVEN_SELFTEST_FORCE_FAIL=1)";
+    if (!bad) return "";
+    std::ostringstream o;
+    o << bad << " of " << 2 * N << " values wrong (first at " << first << ": " << got[first] << ", want "
+      << (first < N ? want[first] : want[(uint32_t)(((uint64_t)(first - N) * 7919u) % N)]) << ")";
+    return o.str();
+}
+
 // timestamps: a query heap of n and its readback buffer
 struct Stamps {
     Dx& v;

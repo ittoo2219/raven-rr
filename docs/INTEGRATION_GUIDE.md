@@ -76,8 +76,9 @@ These points are newer than the rest of this guide and than the Japanese version
   (fp32), against 1.02 ms on D3D12. Fallback, if a GPU fails with these tiles: PX 1 with `nn_conv_nosmem.slang`, a
   kernel without shared memory (1.62 ms on the 5070; `build_spv.py` uses it for any PX 1 layer on Vulkan). Not yet
   run on another vendor's GPU.
-- **Hardware verified so far**: NVIDIA RTX 5070 / 5070 Ti / 3060 Laptop, AMD RX 9060 XT (the GPU check passed on D3D12 and Vulkan with
-  no manual fixes). WARP and lavapipe (software) for correctness. Intel: not verified.
+- **Hardware verified so far**: NVIDIA RTX 5070 / 5070 Ti / 3060 Laptop, AMD RX 9060 XT, Intel integrated graphics (Core Ultra 7
+  155U) (the GPU check passed on D3D12 and Vulkan with no manual fixes). WARP and lavapipe (software) for correctness. Intel Arc
+  discrete GPUs: not verified.
 
 ---
 
@@ -432,7 +433,8 @@ composite).
   `Assets/StreamingAssets/OpenRR/{weights,dxil}`.
 - From source: copy `unity/Assets/` of this repository into the project (with the `.meta` files), build
   `nrrr_unity.dll` (`-DUNITY_PLUGIN_API`, see the README) into `Assets/NRLive/Plugins/x86_64/`, and copy `weights/`
-  and the DXIL build (`passes/_build/dxil`: files ending in `_prod.dxil` or `_x32.dxil`, and all `nn_*`) into
+  and the DXIL build (`passes/_build/dxil`: files ending in `_prod.dxil` or `_x32.dxil`, all `nn_*`, and
+  `st16_*.dxil`, the D3D12 start-up self-test) into
   `Assets/StreamingAssets/OpenRR/weights` and `.../dxil`.
 
 **Installing (in the game project)**
@@ -799,9 +801,10 @@ Decisions for fixes in v1.2 are made on U4, U5 and the Blender selection data, n
     the model size set by the speed budget (unverified). Not yet separated.
 
 **Other limits (unchanged from v1.0)**
-- Resolutions other than 640×360, and Intel hardware, are not verified. On the AMD RX 9060 XT a frame takes 1.19 ms with
+- Resolutions other than 640×360, and Intel Arc discrete GPUs, are not verified. On the AMD RX 9060 XT a frame takes 1.19 ms with
   Vulkan matrix units and 3.38 ms with D3D12 plain compute (its network alone 2.66 ms); on the RTX 3060 Laptop 1.51 ms and
-  3.46 ms (network 2.36 ms). Use Vulkan where the engine allows it.
+  3.46 ms (network 2.36 ms). Use Vulkan where the engine allows it. The Intel integrated GPU of a Core Ultra 7 155U
+  (15 W class, no matrix units) gives correct output at 25.3 ms (D3D12) and 26.6 ms (Vulkan): not real-time.
 - Indirect light in dark rooms: clamping overly bright 1spp samples (chapter 2, recommended) removes the indirect light
   carried by rare bright paths. The darker the room, the larger the loss
   (Unity HDRP Room 3: visible diffuse 0.42 to 0.69 times the reference). To fix it, reduce the sample noise itself

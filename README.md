@@ -35,16 +35,18 @@ and log messages still use that name.
 
 Other GPUs, from the GPU check (whole frame / network only):
 
-| GPU | Vulkan, matrix units | D3D12, plain compute |
+| GPU | Vulkan (matrix units where offered) | D3D12, plain compute |
 |---|---|---|
 | AMD RX 9060 XT | **1.19 ms** / 0.47 ms | 3.38 ms / 2.66 ms |
 | NVIDIA RTX 3060 Laptop | **1.51 ms** / 0.59 ms | 3.46 ms / 2.36 ms |
+| Intel Graphics (Core Ultra 7 155U, integrated) | 26.6 ms (plain compute: no matrix units) | 25.3 ms / 18.2 ms |
 
-- Both passed on D3D12 and Vulkan with the automatic choices and no manual fixes (64 frames; worst error against the
-  PyTorch model 0.0019 / 0.00022 on the RX 9060 XT and 0.00020 / 0.00022 on the RTX 3060 Laptop, D3D12 / Vulkan;
-  limit 0.005). On the laptop, which also has an Intel integrated GPU, the NVIDIA GPU was picked automatically.
+- All three passed on D3D12 and Vulkan with the automatic choices and no manual fixes (64 frames; worst error against the
+  PyTorch model 0.0019 / 0.00022 on the RX 9060 XT, 0.00020 / 0.00022 on the RTX 3060 Laptop and 0.00020 / 0.00020 on
+  the Intel integrated GPU, D3D12 / Vulkan; limit 0.005). On the laptop, which also has an Intel integrated GPU, the NVIDIA GPU was picked automatically.
 - The plain-compute network is much slower than the matrix-unit one on these GPUs; use Vulkan where your engine allows
-  it. Making the D3D12 version faster is planned. Intel Arc: not verified.
+  it. Making the D3D12 version faster is planned. The Intel result is a low-power (15 W class) integrated GPU: it shows
+  the output is right on Intel, not real-time speed. Intel Arc discrete GPUs: not verified.
 - The matrix-unit version uses `VK_KHR_cooperative_matrix` (fp16 inputs, fp32 accumulation). The runners query the
   device and pick the fastest version it can run; GPUs without matrix units get the plain compute version (fp16, or
   fp32 on GPUs without native 16-bit shader operations). `--probe` prints what the device offers and what was chosen.
@@ -98,8 +100,8 @@ on the same inputs.
 - Vulkan 1.3 (matrix-unit version: `VK_KHR_cooperative_matrix` with a 16×16×16 fp16 shape and subgroup size 32,
   fixed through subgroup size control where the default differs), or D3D12 with shader model 6.2.
   fp16 is used where the device has native 16-bit shader operations, fp32 otherwise.
-- Verified: NVIDIA RTX 5070 / 5070 Ti / 3060 Laptop, AMD RX 9060 XT; software implementations (WARP, lavapipe) for correctness.
-  Intel: not verified.
+- Verified: NVIDIA RTX 5070 / 5070 Ti / 3060 Laptop, AMD RX 9060 XT, Intel integrated graphics (Core Ultra 7 155U, correct
+  but slow); software implementations (WARP, lavapipe) for correctness. Intel Arc discrete GPUs: not verified.
 
 ## Known limits (v1.1)
 

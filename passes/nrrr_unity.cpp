@@ -273,6 +273,16 @@ UNITY_INTERFACE_EXPORT int NRRR_Init(const char* dxil, const char* ref, int W, i
                 Log("variant: " + was + " -> " + c->variant + (half ? " (native 16-bit shader ops)" : " (no native 16-bit shader ops: all fp32)"));
             }
         }
+        // 2026-12-18: the plugin binds root UAVs; prod runs only if the self-test of fp16 root UAVs passes, else x32 (a
+        // driver that got 2-byte root UAVs wrong would give wrong output with no error)
+        if (c->variant == "prod") {
+            std::string st;
+            const auto t0 = std::chrono::steady_clock::now();
+            try { st = SelfTest16(v, fs::path(dxil)); } catch (const std::exception& e) { st = std::string("error: ") + e.what(); }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (st.empty()) Log("self-test fp16 root UAVs: ok (" + std::to_string((int)(ms + 0.5)) + " ms)");
+            else { c->variant = "x32"; Log("self-test fp16 root UAVs: FAILED (" + st + ") -> variant x32 (all fp32)"); }
+        }
         const std::string var = c->variant;
         // root UAVs: no descriptor heap, so Unity's own heap stays bound for its dispatches after the event
         c->P = std::make_unique<Passes>(v, (uint32_t)W, (uint32_t)H, fs::path(dxil), var, &ei, out ? &eo : nullptr, true);
