@@ -433,8 +433,10 @@ composite).
   `OpenRRHdrpSetup.cs`, `OpenRRHdrpAssets.cs`, `OpenRRHdrp.compute`, `OpenRRComposite.shader`,
   `OpenRRObjectMotion.shader`, `Resources/OpenRRHdrpAssets.asset` (references to the shaders), the tracer
   (`NRTrace*.raytrace`, `NRTrace*.hlsl`, `NRTraceProxy.shader`), `Plugins/x86_64/nrrr_unity.dll`, the weights
-  (`weights.txt`, `weights_fp32.bin`) and the DXIL (production and fp32 variants of the passes, and the network) in
-  `Assets/StreamingAssets/OpenRR/{weights,dxil}`.
+  (`weights.txt`, `weights_fp32.bin`) and the DXIL (production and fp32 variants of the passes, the network, and the
+  start-up self-test `st16_*.dxil`) in `Assets/StreamingAssets/OpenRR/{weights,dxil}`. The plugin runs the self-test once
+  when it starts with the fp16 variant and switches to the all-fp32 variant if it fails (the variant chosen is in
+  `NRRR_GetInfo`).
 - From source: copy `unity/Assets/` of this repository into the project (with the `.meta` files), build
   `nrrr_unity.dll` (`-DUNITY_PLUGIN_API`, see the README) into `Assets/NRLive/Plugins/x86_64/`, and copy `weights/`
   and the DXIL build (`passes/_build/dxil`: files ending in `_prod.dxil` or `_x32.dxil`, all `nn_*`, and
