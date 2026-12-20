@@ -59,7 +59,8 @@ On a frozen Unity HDRP benchmark (three 64-frame sequences with camera motion, l
 4096-spp path-traced reference), RAVEN RR v1.1 beats NRD RELAX on nearly every measure and beats NRD REBLUR on
 correctness (REBLUR's specular is 13–19% too dark there), while REBLUR flickers less. An optional display stabilizer pass
 (+0.03 ms) brings RAVEN RR's frame-to-frame flicker below REBLUR's at a small cost in accuracy. Details and the cases where
-RAVEN RR loses are in the [integration guide](docs/INTEGRATION_GUIDE.md), chapter 10. NRD results use NRD v4.18 with its default settings
+RAVEN RR loses are in the [integration guide](docs/INTEGRATION_GUIDE.md), chapter 10. One of them: in a scene full of thin
+occluders seen by a still camera, RELAX is closer to the reference (see Known limits). NRD results use NRD v4.18 with its default settings
 on the same inputs.
 
 ## What is in this repository
@@ -110,6 +111,9 @@ on the same inputs.
   can be off by up to 25%, and recovery after a light turns off takes about 7 frames.
 - It does not use ray hit distance yet; camera-motion specular is slightly less stable than NRD's.
 - Dark rooms lose some indirect light when very bright 1-spp samples are clamped (recommended setting).
+- With a still camera, fine dark gaps a few pixels wide are filled with light from their surroundings: for example, the
+  thin balusters of a railing glow evenly instead of staying dark with lit edges. In scenes full of such small occluders,
+  NRD RELAX is closer to the reference (guide chapter 10).
 - On Vulkan, the plain compute version uses a different tile shape for its small layers than on D3D12: the D3D12 tiles
   ended in a device loss on an RTX 5070 under Vulkan (cause unknown). A slower kernel without shared memory
   (`nn/nn_conv_nosmem.slang`) is kept as a fallback.

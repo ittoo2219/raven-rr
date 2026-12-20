@@ -752,7 +752,8 @@ report), and **2 were not reached**. The following points are stated openly and 
 
 **Where it loses to NRD (v1.1, as of 2026-12-10)**
 
-The main comparison is NRD REBLUR (RAVEN RR beats RELAX in almost everything except speed). Numbers come from M5 (frozen
+The main comparison is NRD REBLUR (on the frozen benchmark RAVEN RR beats RELAX in almost everything except speed;
+the reading-room case below is an exception). Numbers come from M5 (frozen
 benchmark, report only), comparisons in the demo, and the speed benchmark.
 Decisions for fixes in v1.2 are made on U4, U5 and the Blender selection data, not on the frozen benchmark.
 
@@ -794,6 +795,16 @@ Decisions for fixes in v1.2 are made on U4, U5 and the Blender selection data, n
   - Jitter with a moving camera (seq_cam temporal error 0.0709 vs. 0.0678; v1.0 also 0.0708): NRD tracks the motion of
     specular reflections with hitT. RAVEN RR does not use hitT (item 5 above).
     Adding it as an input is expected to reduce this (unverified) (more input makes it slower).
+  - Fine dark gaps with a still camera (found 2026-12-17 in a showcase scene: a reading room full of bookshelves, with a
+    gallery railing of thin balusters): RAVEN RR keeps blurring the indirect light spatially even where a pixel has a long
+    history, so gaps and thin objects a few pixels wide take light from their surroundings. In the final picture
+    (1280×720 with direct light, TAA, FSR 1 to 1920×1080) the railing's balusters glow evenly, where the reference and
+    NRD RELAX / REBLUR keep them dark with only their edges lit. With the camera held still, the mean luma error against
+    the reference over 4×4 blocks (0 to 255) was 4.40 for RAVEN RR vs. 2.73 for RELAX and 4.43 for REBLUR (a plain
+    64-frame average of the 1-spp input: 2.41). Averaging RAVEN RR's output over 16 frames barely changes it (4.27 to
+    4.24), so it is a bias, not noise; RELAX shrinks its blur as the history grows. In scenes like this RELAX is closer
+    to the reference. Planned for v1.2 (needs retraining): give the network an input accumulated along the history, so
+    it can rely on it where the history is long, and add training scenes with many small occluders.
 - **Cause not yet known**
   - The seq_light diffuse error (0.0573 vs. 0.0538; v1.0 0.0607) and the image PSNR in the lit-window scene (38.69 vs.
     39.62dB; v1.0 also 38.73).
