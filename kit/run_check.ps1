@@ -1,6 +1,6 @@
-﻿# Open RR v1.1 preview - GPU check (release preparation). Runs the two runners on this PC's GPU with automatic selection,
+﻿# RAVEN RR 0.1.0 preview - GPU check (release preparation). Runs the two runners on this PC's GPU with automatic selection,
 # writes text results to results\ and packs them into results_<date>.zip. No names of this PC, user or folders go in.
-# Open RR v1.1 プレビュー - GPU の確かめ。この PC の GPU で 2 つの実行器を自動の選択で動かし、結果のテキストを zip にまとめます。
+# RAVEN RR 0.1.0 プレビュー - GPU の確かめ。この PC の GPU で 2 つの実行器を自動の選択で動かし、結果のテキストを zip にまとめます。
 param([string]$Device = "auto")   # (for the developer's own test: a GPU by name, e.g. 5070; leave it for the check)
 $ErrorActionPreference = "Continue"
 $kit = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -39,7 +39,7 @@ function Run-Step([string]$name, [string]$exe, [string[]]$a, [int]$timeoutSec = 
     return $rc
 }
 
-Write-Host "Open RR GPU check / GPU の確かめ"
+Write-Host "RAVEN RR 0.1.0 GPU check / GPU の確かめ"
 Write-Host "Please save your work and close games or heavy apps first. / 作業を保存し、ゲームなど重いアプリを閉じてから進めてください。"
 
 # 0. this PC: Windows version and the GPUs (name, driver) - no PC or user name

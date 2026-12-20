@@ -1,9 +1,9 @@
-﻿Open RR v1.1 preview - GPU check
-================================
+﻿RAVEN RR 0.1.0 preview - GPU check
+==================================
 
 日本語
 ------
-Open RR（オープンな軽量 AI レイ再構成。レイトレースのノイズを取る処理）が、この PC の GPU で
+RAVEN RR（オープンな軽量 AI レイ再構成。レイトレースのノイズを取る処理）が、この PC の GPU で
 手直しなしで正しく動くかを確かめるためのセットです。インストールは要りません。5〜10 分ほどかかります。
 
 1. 開いている作業を保存し、ゲームなど重いアプリを閉じてください
@@ -20,7 +20,7 @@ PC の名前・ユーザー名・フォルダの場所は入れていません�
 
 English
 -------
-This kit checks that Open RR (an open, lightweight AI ray reconstruction: it removes ray-tracing noise) runs correctly
+This kit checks that RAVEN RR (an open, lightweight AI ray reconstruction: it removes ray-tracing noise) runs correctly
 on this PC's GPU with no manual fixes. Nothing is installed. It takes about 5-10 minutes.
 
 1. Save your work and close games or other heavy apps (it is the first run on this GPU; if the GPU stopped, the
@@ -35,5 +35,5 @@ The results are text only (Windows version, GPU name and driver version, the cho
 reference, timings). They contain no PC name, user name or folder path. Delete the folder when done; nothing else is
 written on the PC.
 
-Contents: pass_run.exe (Vulkan), pass_run_d3d12.exe (D3D12), spv\ and dxil\ (shaders), ref\ (Open RR v1.1 weights and
+Contents: pass_run.exe (Vulkan), pass_run_d3d12.exe (D3D12), spv\ and dxil\ (shaders), ref\ (RAVEN RR model v1.1 weights and
 one 64-frame reference scene, 640x360).

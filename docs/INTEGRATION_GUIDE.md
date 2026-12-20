@@ -1,4 +1,8 @@
-# RAVEN RR Integration Guide (v1.1 preview)
+# RAVEN RR Integration Guide (release 0.1.0 preview, model v1.1)
+
+Release 0.1.0 is the first public release. It ships model v1.1. In this guide v1.0, v1.1 and v1.2 name generations of
+the trained model (v1.0 was used during development and never released), not releases. Until release 1.0, inputs,
+file formats and the API may change without a compatibility promise.
 
 (Phase 4 implementation, 2026-12-07. Updated to the v1.1 weights on 2026-12-10. Release-preparation note added on 2026-12-16.)
 
@@ -425,7 +429,7 @@ objects and changing lights. The content is the same as the HDRP integration in 
 composite).
 
 **Getting the package**
-- Prebuilt: `RAVEN_RR_HDRP_v1.1.unitypackage` on the Releases page. Contents: `OpenRRIndirectPass.cs`,
+- Prebuilt: `RAVEN_RR_HDRP_0.1.0.unitypackage` on the Releases page. Contents: `OpenRRIndirectPass.cs`,
   `OpenRRHdrpSetup.cs`, `OpenRRHdrpAssets.cs`, `OpenRRHdrp.compute`, `OpenRRComposite.shader`,
   `OpenRRObjectMotion.shader`, `Resources/OpenRRHdrpAssets.asset` (references to the shaders), the tracer
   (`NRTrace*.raytrace`, `NRTrace*.hlsl`, `NRTraceProxy.shader`), `Plugins/x86_64/nrrr_unity.dll`, the weights
@@ -716,7 +720,7 @@ composite).
 
 ---
 
-## 10. Known limits (v1.1, 2026-12-10; carried over to v1.2)
+## 10. Known limits (release 0.1.0 = model v1.1, 2026-12-10; carried over to model v1.2)
 
 v1.1 is a model retrained to improve light switching and moving objects with game-engine (Unity) input. When it was
 adopted, it met 3 of the plan's 5 completion criteria (speed, the shader closed loop with the new weights, the M5

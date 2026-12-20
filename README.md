@@ -1,8 +1,12 @@
 # RAVEN RR
 
-**Real-time Any-Vendor Efficient Neural Ray Reconstruction** — v1.1 preview
+**Real-time Any-Vendor Efficient Neural Ray Reconstruction** — 0.1.0 preview
 
 `Apache-2.0` · `Vulkan 1.3 / D3D12` · `pure compute shaders` · `Unity HDRP plugin` · `0.69 ms on an RTX 5070 at 640×360`
+
+**Versions.** This is the first public release, 0.1.0. Until 1.0, inputs, file formats and the API may change between
+releases without a compatibility promise. It ships the network called **model v1.1** in the guide and the results
+below (v1.0, v1.1, v1.2 name generations of the trained model, not releases; model v1.0 was never released).
 
 ![The same 1 spp input denoised by NRD REBLUR and by RAVEN RR, next to the input and a converged reference](docs/media/compare_still.jpg)
 
@@ -56,7 +60,7 @@ Other GPUs, from the GPU check (whole frame / network only):
 ## Quality in one paragraph
 
 On a frozen Unity HDRP benchmark (three 64-frame sequences with camera motion, light changes and moving objects, against a
-4096-spp path-traced reference), RAVEN RR v1.1 beats NRD RELAX on nearly every measure and beats NRD REBLUR on
+4096-spp path-traced reference), RAVEN RR (model v1.1) beats NRD RELAX on nearly every measure and beats NRD REBLUR on
 correctness (REBLUR's specular is 13–19% too dark there), while REBLUR flickers less. An optional display stabilizer pass
 (+0.03 ms) brings RAVEN RR's frame-to-frame flicker below REBLUR's at a small cost in accuracy. Details and the cases where
 RAVEN RR loses are in the [integration guide](docs/INTEGRATION_GUIDE.md), chapter 10. One of them: in a scene full of thin
@@ -69,14 +73,14 @@ on the same inputs.
 |---|---|
 | `passes/` | The RAVEN RR passes (`passes.slang`), the shader build script (`build_spv.py`), the stand-alone runners for Vulkan (`pass_run.cpp`) and D3D12 (`pass_run_d3d12.cpp`), the shared host code, and the Unity native plugin (`nrrr_unity.cpp`) |
 | `nn/` | The network kernels: matrix units (`nn_conv_cm.slang`), plain compute (`nn_conv.slang`, `nn_conv_nosmem.slang`), the layer table (`nn_net.h`) |
-| `weights/` | The v1.1 weights (`weights_fp16.bin` 1.4 MB, `weights_fp32.bin` 2.8 MB; `weights.txt` / `weights.json`: layer names, shapes, offsets) |
+| `weights/` | The model v1.1 weights (`weights_fp16.bin` 1.4 MB, `weights_fp32.bin` 2.8 MB; `weights.txt` / `weights.json`: layer names, shapes, offsets) |
 | `unity/Assets/` | The Unity HDRP integration: a custom pass and a DXR 1-spp tracer |
 | `kit/` | The GPU check (`run_check.bat`) used with the prebuilt runners |
 | `docs/` | The [integration guide](docs/INTEGRATION_GUIDE.md): inputs, outputs, passes, memory, D3D12 and Vulkan bindings, verification, known limits |
 
 ## Getting started
 
-1. **Check your GPU (no build, no engine)**: download `raven_rr_check_v11.zip` from the Releases page, unpack it and run
+1. **Check your GPU (no build, no engine)**: download `raven_rr_check_0.1.0.zip` from the Releases page, unpack it and run
    `run_check.bat`. It runs a 64-frame closed loop on a stored scene with both runners (D3D12 and Vulkan), compares
    every frame with the outputs of the PyTorch model, and writes a `results_<date>.zip` of plain text (no PC or user
    names).
@@ -87,11 +91,11 @@ on the same inputs.
    - Runners: `cmake -S passes -B passes/_build -G "Visual Studio 17 2022"`, then
      `cmake --build passes/_build --config Release`. Add `-DUNITY_PLUGIN_API=<Unity>/Editor/Data/PluginAPI` to also
      build the Unity plugin.
-   - Reference data: `raven_rr_ref_v11.zip` from the Releases page (the weights and one 64-frame scene; 690 MB, 1.6 GB
+   - Reference data: `raven_rr_ref_0.1.0.zip` from the Releases page (the weights and one 64-frame scene; 690 MB, 1.6 GB
      unpacked into `ref/`). Then, for example,
      `pass_run --loop --scene 810001 --device auto --variant auto --net auto --allow-gpu --ref ref`.
 3. **Integrate into an engine**: read the [integration guide](docs/INTEGRATION_GUIDE.md).
-4. **Unity HDRP** (Unity 6000.3, HDRP 17.3, Windows, D3D12): import `RAVEN_RR_HDRP_v1.1.unitypackage` from the Releases
+4. **Unity HDRP** (Unity 6000.3, HDRP 17.3, Windows, D3D12): import `RAVEN_RR_HDRP_0.1.0.unitypackage` from the Releases
    page and add `OpenRRHdrpSetup` to a GameObject (guide chapter 7-4). The sources are in `unity/Assets/`.
 
 ## Requirements
@@ -104,10 +108,10 @@ on the same inputs.
 - Verified: NVIDIA RTX 5070 / 5070 Ti / 3060 Laptop, AMD RX 9060 XT, Intel integrated graphics (Core Ultra 7 155U, correct
   but slow); software implementations (WARP, lavapipe) for correctness. Intel Arc discrete GPUs: not verified.
 
-## Known limits (v1.1)
+## Known limits (0.1.0, model v1.1)
 
 - Only 640×360 has been verified.
-- Specular on some synthetic scenes is worse than v1.0, the first frame after a light turns on while the camera moves
+- Specular on some synthetic scenes is worse than the earlier model v1.0 (not released), the first frame after a light turns on while the camera moves
   can be off by up to 25%, and recovery after a light turns off takes about 7 frames.
 - It does not use ray hit distance yet; camera-motion specular is slightly less stable than NRD's.
 - Dark rooms lose some indirect light when very bright 1-spp samples are clamped (recommended setting).
