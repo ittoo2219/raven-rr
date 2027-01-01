@@ -20,8 +20,21 @@ using Microsoft::WRL::ComPtr;
 #ifdef PASS_HOST_THROW
 #define CHECK(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { char m_[256]; std::snprintf(m_, sizeof m_, "FAILED %s: 0x%08lx (line %d)", #x, (unsigned long)hr_, __LINE__); throw std::runtime_error(m_); } } while (0)
 #else
-#define CHECK(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { std::fprintf(stderr, "FAILED %s: 0x%08lx (line %d)\n", #x, (unsigned long)hr_, __LINE__); std::exit(1); } } while (0)
+#define CHECK(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { std::fprintf(stderr, "FAILED %s: 0x%08lx (line %d)\n", #x, (unsigned long)hr_, __LINE__); std::exit(DeviceLost(hr_) ? RC_DEVICE_LOST : RC_CANNOT_RUN); } } while (0)
 #endif
+static bool DeviceLost(HRESULT hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_RESET; }
+
+// The highest shader model that the D3D12 runtime, the driver and the GPU know together, asked from the newest downwards
+// (2027-01-01): a runtime answers E_INVALIDARG for a model it does not know (the one of Windows 10 stops at 6.5 or earlier), which
+// says nothing about the GPU. 0: not even 6.2, the least RAVEN RR needs. feature(f, data, size): CheckFeatureSupport
+template <class F> static D3D_SHADER_MODEL HighestShaderModel(const F& feature) {
+    for (int m = 0x6a; m >= 0x62; m--) {   // (numbers: an older SDK's headers do not name the newest ones)
+        D3D12_FEATURE_DATA_SHADER_MODEL sm{(D3D_SHADER_MODEL)m};
+        if (SUCCEEDED(feature(D3D12_FEATURE_SHADER_MODEL, &sm, (UINT)sizeof sm)))
+            return sm.HighestShaderModel >= (D3D_SHADER_MODEL)0x62 ? sm.HighestShaderModel : (D3D_SHADER_MODEL)0;
+    }
+    return (D3D_SHADER_MODEL)0;
+}
 
 // ---------------------------------------------------------------------------------------------------- D3D12 basics
 struct DBuf { ID3D12Resource* r = nullptr; uint64_t off = 0, size = 0; };   // a view of r (the arena, or its own resource)
@@ -108,7 +121,7 @@ struct Dx {
 #ifdef PASS_HOST_THROW
             throw std::runtime_error("device removed");
 #else
-            std::exit(3);
+            std::exit(RC_DEVICE_LOST);
 #endif
         }
     }
@@ -192,7 +205,14 @@ static ComPtr<ID3D12PipelineState> MakePso(Dx& v, ID3D12RootSignature* root, con
     ComPtr<ID3D12PipelineState> p;
     HRESULT hr = v.dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&p));
     v.Drain();
-    if (FAILED(hr)) Die("pipeline " + dxil.string() + ": " + std::to_string((unsigned long)hr));
+    if (FAILED(hr)) {
+        char h[16]; std::snprintf(h, sizeof h, "0x%08lx", (unsigned long)hr);
+        const std::string m = "pipeline " + dxil.string() + ": " + h;
+#ifndef PASS_HOST_THROW
+        if (DeviceLost(hr)) { std::fprintf(stderr, "%s (device lost)\n", m.c_str()); std::exit(RC_DEVICE_LOST); }   // as CHECK (2027-01-01)
+#endif
+        Die(m);
+    }
     return p;
 }
 
@@ -441,6 +461,7 @@ struct PlainNetDx : NetBase {
         // weights: PyTorch OIHW fp32 -> per layer [chunk of 8 input ch][cout][tap][8] then the bias, 16-byte aligned (as
         // pass_run.cpp PlainNet / nn_run_d3d12.cpp)
         const NetWeights nw(ref);
+        weightsFnv = nw.fnv;
         std::vector<float> wp;
         for (const LayerDef& Ld : L) {
             const float* W = nw.W(Ld);

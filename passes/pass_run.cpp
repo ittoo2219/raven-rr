@@ -29,11 +29,14 @@
 // timing). On lavapipe this only exercises the code; the times mean something on a GPU only.
 //
 //   pass_run [--check] [--time 40] [--ref ref] [--scene 10048] [--frames 1,2] [--spv <dir>]
-//            [--variant x32] [--loop [--loop-frames 64]] [--net plain|cm [--nn-tile name=tw,th,wm,coutg[,dbuf]]...]
-//            [--device llvmpipe | 5070] [--allow-gpu] [--validation] [--json out.json] [--stab [--dump-stab dir]]
+//            [--variant x32] [--loop [--loop-frames 64]] [--reset-test 10] [--net auto|plain|cm
+//            [--nn-tile name=tw,th,wm,coutg[,dbuf]]...] [--device llvmpipe | 5070 | auto] [--allow-gpu] [--validation]
+//            [--json out.json] [--stab [--dump-stab dir]]   (the whole list and the exit codes: the usage text in Run)
+// --reset-test K (2027-01-01): flags 32 (drop the history) after K frames against a fresh start, bit for bit (pass_host.h)
 // --stab (2026-12-10, v1.1 plan 4-1): the display stabilizer p8_stab after P7 in the loop and the timing (passes.slang P8);
 // --dump-stab: the loop writes its per-frame inputs and output for the offline stabilizer check (not published) stabcheck (pass_host.h)
-// The SPIR-V comes from build_spv.py (_build/spv/<entry>_<variant>.spv; variants prod, x32, dbg, dbg16, p32, sall).
+// The SPIR-V comes from build_spv.py (_build/spv/<entry>_<variant>.spv; variants prod, x32, dbg, dbg16, p32, sall; the
+// networks nn_*.spv and cm/cm3_*.spv).
 //
 // Safety (the development log, not published Phase 4-1: new kernels faulted the RTX 5070 and froze the desktop): the default device is
 // the CPU implementation (lavapipe, "llvmpipe"); a GPU is used only with --allow-gpu and a --device naming it ("5070" does
@@ -59,16 +62,66 @@
 #include <chrono>
 #include <vector>
 
-#ifdef OPENRR_KIT
-// the release kit (release preparation): the shaders and the reference next to the exe (spv\, ref\); no source tree, no
-// compiler, and no path of the build machine in the binary
+// (OPENRR_KIT, the release kit, release preparation: the shaders and the reference next to the exe (spv\, ref\); no source
+// tree, no compiler, and no path of the build machine in the binary)
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
 #endif
+// 2027-01-01: Die and VKC throw (main prints the text and ends with the exit code), so that --net auto can go on with the
+// plain network when the matrix-unit one cannot be created
+#define PASS_HOST_THROW 1
 #include "pass_host.h"   // the backend-free part (Phase 4-4): reference files, PassesCore, Drive; and ../nn/nn_net.h
 
+struct VkLost : std::runtime_error { using std::runtime_error::runtime_error; };   // VK_ERROR_DEVICE_LOST
+static void VkCheck(VkResult r, const char* what, int line) {
+    if (r == VK_SUCCESS) return;
+    const std::string m = std::string("FAILED ") + what + ": " + std::to_string((int)r) + " (line " + std::to_string(line) + ")";
+    if (r == VK_ERROR_DEVICE_LOST) throw VkLost(m + ", VK_ERROR_DEVICE_LOST");
+    throw std::runtime_error(m);
+}
+#define VKC(x) VkCheck((x), #x, __LINE__)
 
-#define VKC(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { std::fprintf(stderr, "FAILED %s: %d (line %d)\n", #x, (int)r_, __LINE__); std::exit(1); } } while (0)
+// Starts a program with an argument list (no shell, so folders may hold spaces or any other character; 2027-01-01) and waits
+// for it; what it prints goes to `log`. Its exit code, or -1 when it could not be started
+static int RunTool(const fs::path& exe, const std::vector<fs::path>& args, const fs::path& log) {
+#ifdef _WIN32
+    std::wstring cmd = L"\"" + exe.wstring() + L"\"";   // (nothing here holds a quote or ends in a backslash)
+    for (const fs::path& a : args) cmd += L" \"" + a.wstring() + L"\"";
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE h = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = h;
+    PROCESS_INFORMATION pi{};
+    DWORD rc = (DWORD)-1;
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &rc);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return (int)rc;
+#else
+    std::vector<std::string> s{exe.string()};
+    for (const fs::path& a : args) s.push_back(a.string());
+    std::vector<char*> av;
+    for (std::string& x : s) av.push_back(x.data());
+    av.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    pid_t pid = 0; int st = 0;
+    const bool ran = posix_spawnp(&pid, av[0], &fa, nullptr, av.data(), environ) == 0 && waitpid(pid, &st, 0) == pid;
+    posix_spawn_file_actions_destroy(&fa);
+    return ran && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+#endif
+}
 
 
 // ---------------------------------------------------------------------------------------------------- Vulkan basics
@@ -289,7 +342,8 @@ struct Passes : PassesCore<Vk, VBuf> {
 
 // ---------------------------------------------------------------------------------------------------- the network
 // --nn-upto N (release preparation bring-up, 2026-12-16): record only the network's first N dispatches (new kernels on a GPU
-// one layer more at a time; the outputs are then incomplete, so the loop's verdict means nothing, only faults count)
+// one layer more at a time; the outputs are then incomplete, so the loop's verdict means nothing and is not in the exit
+// code, only faults count)
 static size_t gNnUpto = SIZE_MAX;
 // The 4-1 plain kernel (nn/nn_conv.slang; no matrix units, so it also runs on lavapipe), one dispatch per
 // layer (21, the head not fused), tiles of nn_net.h DefaultTile (its Vulkan tiles). f32: tensors fp32 (TF32 1), else fp16 as in 4-1. The
@@ -316,6 +370,7 @@ struct PlainNet : NetBase {
     VBuf dbg;
     std::string Desc() const override { return std::string("plain ") + (f32 ? "fp32" : "fp16") + (debugOob ? ", DEBUGOOB" : ""); }
     size_t OwnTensorBytes() const override { return tensorBytes; }
+    double WeightsMB() const override { return weightBytes / 1048576.0; }
 
     void ClearDbg() { std::vector<uint32_t> z(1 + 16 * 4 + 9, 0); v.Upload(dbg, z.data(), z.size() * 4); }
     long long TakeDbg(const char* what) override {
@@ -343,6 +398,7 @@ struct PlainNet : NetBase {
         // weights: PyTorch OIHW fp32 -> per layer [chunk of 8 input ch][cout][tap][8] then the bias, 16-byte aligned (as
         // nn_run_vk.cpp / nn_run_d3d12.cpp)
         const NetWeights nw(ref);
+        weightsFnv = nw.fnv;
         std::vector<float> wp;
         for (const LayerDef& Ld : L) {
             const float* W = nw.W(Ld);
@@ -462,17 +518,40 @@ struct PlainNet : NetBase {
 
 // The 4-1 matrix-unit network (nn/nn_conv_cm.slang v3: VK_KHR_cooperative_matrix, fp16 tensors, fp32
 // accumulators), 20 dispatches with the 1x1 head fused into up.3.convs.0, exactly as nn_run_vk.cpp --kernel cm: the same
-// weights layout, defines and shader keys, so the SPIR-V that nn_run_vk / cm_sweep.py built and checked
-// (nn/_build/shaders_spv/<key>.spv) is reused; a missing or stale one is compiled with slangc (Windows only).
-// Tiles: nn_run_vk's DefaultTileCM, or --nn-tile name=tw,th,wm,coutg[,dbuf] per layer (cm_sweep.py's best.json "args" with
-// --tile renamed). The dbg variants compile it with DEBUGOOB (every access checked, reports through binding 5).
+// weights layout, defines and shader keys. The SPIR-V of a key: <spv dir>/cm/<key>.spv (build_spv.py --cm, 2027-01-01), else
+// the one nn_run_vk / cm_sweep.py built (nn/_build/shaders_spv/<key>.spv), else it is compiled with slangc.
+// Tiles: TunedTiles (2027-01-01: the default; before, only with --nn-tile-preset 5070), DefaultTileCM (the first ones of
+// 4-1, --nn-tile-preset untuned: up to 46 KB of groupshared memory, more than many GPUs have), or --nn-tile
+// name=tw,th,wm,coutg[,dbuf] per layer (cm_sweep.py's best.json "args" with --tile renamed). The dbg variants compile it
+// with DEBUGOOB (every access checked, reports through binding 5).
 struct TileCM { int tw, th, wm, coutg, dbuf = 1; };
+using TileMap = std::map<std::string, std::vector<int>>;   // layer name -> tw, th, wm, coutg[, dbuf]
 static TileCM DefaultTileCM(const LayerDef& L, const TensorDef& out) {   // nn_run_vk.cpp
     if (out.h == 360) return {64, 2, 4, L.cout, 1};
     if (out.h == 180) return {32, 4, 4, 16, 1};
     if (out.h == 90) return {32, 2, 4, 32, 1};
     if (out.h == 45) return {16, 4, 4, 32, 1};
     return {16, 2, 2, 32, 1};   // 23 x 40
+}
+// "name=tw,th,wm,coutg[,dbuf]" into the map
+static void AddTile(TileMap& m, const std::string& s) {
+    const auto eq = s.find('=');
+    if (eq == std::string::npos) Die("--nn-tile name=tw,th,wm,coutg[,dbuf]");
+    std::vector<int> t; std::stringstream ss(s.substr(eq + 1)); std::string x;
+    while (std::getline(ss, x, ',')) t.push_back(std::atoi(x.c_str()));
+    m[s.substr(0, eq)] = t;
+}
+// the tiles of the 4-1 sweep on the RTX 5070 (docs/openrr_p4/nn_cm_sweep_best.json), the production network's: the fastest
+// there and at most 31 KB of groupshared memory
+static TileMap TunedTiles() {
+    TileMap m;
+    for (const char* s : {"inc.convs.0=32,8,8,8,1", "down.0.0=16,4,4,16,1", "down.0.2.convs.0=32,4,4,16,0", "down.0.2.convs.1=32,4,4,16,0",
+                          "down.1.0=16,4,4,32,0", "down.1.2.convs.0=16,8,8,16,1", "down.1.2.convs.1=16,8,8,16,1", "down.2.0=16,4,4,32,0",
+                          "down.2.2.convs.0=32,4,4,16,0", "down.2.2.convs.1=32,4,4,16,0", "down.3.0=16,2,2,32,1", "down.3.2.convs.0=16,4,4,16,1",
+                          "down.3.2.convs.1=16,4,4,16,1", "up.0.convs.0=16,8,4,16,1", "up.0.convs.1=32,4,4,16,0", "up.1.convs.0=16,8,4,32,1",
+                          "up.1.convs.1=16,8,8,16,1", "up.2.convs.0=16,8,4,16,1", "up.2.convs.1=32,4,4,16,0", "up.3.convs.0=32,4,4,16,0"})
+        AddTile(m, s);
+    return m;
 }
 struct CmParams { uint32_t Win, Hin, Wout, Hout, Wlo, Hlo, wofs, bofs; float sx, sy; uint32_t hwofs, hbofs; };
 static_assert(sizeof(CmParams) == 48, "the cm kernel's push constants");
@@ -496,23 +575,57 @@ struct CmNet : NetBase {
     bool debugOob;
     bool k16 = false;    // the device's only fp16 shape is 16x16x16: every layer KC 16 / NN 16, zero padded (nn_conv_cm.slang CINP CG HN)
     bool sg32 = false;   // the device's default subgroup size is not 32: require 32 (subgroup size control, full subgroups)
-    int tilesSet = 0;
+    std::string tileText;   // which tiles: tuned, untuned, how many with --nn-tile
     size_t tensorBytes = 0, weightBytes = 0, aliasPeak = 0, scratchPeak = 0;
     bool aliased = false;
     size_t OwnTensorBytes() const override { return tensorBytes; }
+    double WeightsMB() const override { return weightBytes / 1048576.0; }
 
     static int Up(int x, int m) { return (x + m - 1) / m * m; }
-    int KcOf(const LayerDef& Ld) const { return (k16 || (Ld.cin % 16 == 0 && Ld.c1 % 16 == 0)) ? 16 : 8; }
-    int NnOf(const LayerDef& Ld, int coutg) const { return (k16 || (KcOf(Ld) == 16 && coutg % 16 == 0)) ? 16 : 8; }
+    static int KcOf(const LayerDef& Ld, bool k16) { return (k16 || (Ld.cin % 16 == 0 && Ld.c1 % 16 == 0)) ? 16 : 8; }
+    static int NnOf(const LayerDef& Ld, int coutg, bool k16) { return (k16 || (KcOf(Ld, k16) == 16 && coutg % 16 == 0)) ? 16 : 8; }
     int Out(const Launch& l) const { return l.head >= 0 ? L[l.head].out : L[l.layer].out; }
+    static TileCM TileOf(const LayerDef& Ld, const TensorDef& to, const TileMap& tiles) {
+        auto it = tiles.find(Ld.name);
+        if (it == tiles.end()) return DefaultTileCM(Ld, to);
+        const auto& a = it->second;
+        if (a.size() < 4) Die(std::string("--nn-tile ") + Ld.name + ": tw,th,wm,coutg[,dbuf]");
+        return {a[0], a[1], a[2], a[3], a.size() > 4 ? a[4] : 1};
+    }
+    // why layer Ld cannot use tile t ("": it can), as misfit() of nn_run_vk.cpp: the tile's shape, then the kernel's groupshared
+    // memory (nn_conv_cm.slang SMEM_U4) against the device's. k16: the matrix columns cg = coutg rounded up to 16 (the extra
+    // ones are zero); head: with the 1x1 head fused in
+    static std::string Misfit(const LayerDef& Ld, const TileCM& t, bool k16, bool head, uint32_t maxSmem) {
+        const int kc = KcOf(Ld, k16), nn = NnOf(Ld, t.coutg, k16), cg = Up(t.coutg, nn), hn = (head && k16) ? 16 : 8;
+        if (t.tw < 16 || t.tw % 16 || t.th < 1 || t.wm < 1 || ((t.tw / 16) * t.th) % t.wm || t.coutg < 8 || t.coutg % 8 || Ld.cout % t.coutg ||
+            (!k16 && t.coutg % nn) || (head && t.coutg != 16) || t.dbuf < 0 || t.dbuf > 1 || 32 * t.wm > 1024)
+            return std::string("cm tile does not fit ") + Ld.name + " (shape)";
+        const int iw = (t.tw - 1) * Ld.stride + Ld.ks, ih = (t.th - 1) * Ld.stride + Ld.ks, mw = (t.tw / 16) * t.th / t.wm;
+        const long long mainU4 = (1LL + t.dbuf) * ((long long)iw * ih * (kc / 8) + (long long)Ld.ks * Ld.ks * kc * (cg / 8));
+        const long long warpU4 = (long long)mw * 16 * cg / 4 + (head ? (long long)mw * 16 * 2 + (long long)mw * 16 * hn / 4 : 0);
+        const long long epiU4 = t.wm * warpU4 + (head ? 16LL * hn / 8 : 0);
+        const long long need = 16 * std::max(mainU4, epiU4);
+        if (need > (long long)maxSmem)
+            return std::string("cm tile does not fit ") + Ld.name + ": it needs " + std::to_string(need) + " bytes of groupshared memory, the device has " + std::to_string(maxSmem);
+        return "";
+    }
+    // the first layer whose tile does not fit the device ("": all fit), before anything is created
+    static std::string Misfit(const TileMap& tiles, bool k16, uint32_t maxSmem) {
+        const auto T = NetTensors();
+        for (const LayerDef& Ld : NetLayers()) {
+            if (std::string(Ld.name) == "head") continue;   // fused into up.3.convs.0
+            const std::string why = Misfit(Ld, TileOf(Ld, T[Ld.out], tiles), k16, std::string(Ld.name) == "up.3.convs.0", maxSmem);
+            if (!why.empty()) return why;
+        }
+        return "";
+    }
     std::string Desc() const override {
         return std::string("cm fp16 (matrix units, head fused, ") + (k16 ? "16x16x16 only, " : "") + (sg32 ? "subgroup 32 required, " : "") +
-               (tilesSet ? std::to_string(tilesSet) + " layers with --nn-tile" : "default tiles") +
-               (aliased ? ", tensors in xin" : "") + (debugOob ? ", DEBUGOOB" : "") + ")";
+               tileText + (aliased ? ", tensors in xin" : "") + (debugOob ? ", DEBUGOOB" : "") + ")";
     }
 
-    // the SPIR-V of a key: shipped with the runner (<spv dir>/cm/<key>.spv, the release kit: no compiler there), else the
-    // cache of nn_run_vk.cpp (valid when newer than the source), else slangc as nn_common.h Slangc
+    // the SPIR-V of a key: built ahead of time (<spv dir>/cm/<key>.spv: build_spv.py --cm, the release kit), else the cache of
+    // nn_run_vk.cpp (valid when newer than the source), else slangc as nn_common.h Slangc
     static fs::path Spv(const std::string& key, const std::string& defs, const fs::path& spvDir) {
         const fs::path shipped = spvDir / "cm" / (key + ".spv");
         if (fs::exists(shipped)) return shipped;
@@ -521,43 +634,46 @@ struct CmNet : NetBase {
         Die("missing " + shipped.string() + " (the cm network's SPIR-V for this device is not in the kit)");
         return shipped;
 #else
-        const fs::path nn = fs::path(__FILE__).parent_path().parent_path() / "nn";
+        const fs::path nn = fs::u8path(__FILE__).parent_path().parent_path() / "nn";   // (UTF-8: /utf-8)
         const fs::path src = nn / "nn_conv_cm.slang", cache = nn / "_build" / "shaders_spv", out = cache / (key + ".spv");
-        if (!fs::exists(src)) Die("missing " + shipped.string() + " (the cm network's SPIR-V for this device is not in the kit)");
+        if (!fs::exists(src)) Die("missing " + shipped.string() + " (build_spv.py --cm builds it)");
         if (fs::exists(out) && fs::last_write_time(out) > fs::last_write_time(src)) return out;
-#ifdef _WIN32
         fs::create_directories(cache);
         // slangc: %SLANGC%, else the copy next to this tree (tools/slang-2026.23.1), else slangc on PATH
+#ifdef _WIN32
         const fs::path slangcLocal = nn.parent_path().parent_path() / "tools" / "slang-2026.23.1" / "bin" / "slangc.exe";
+#else
+        const fs::path slangcLocal = nn.parent_path().parent_path() / "tools" / "slang-2026.23.1" / "bin" / "slangc";
+#endif
         const char* slangcEnv = std::getenv("SLANGC");
         const fs::path slangc = slangcEnv && *slangcEnv ? fs::path(slangcEnv) : fs::exists(slangcLocal) ? slangcLocal : fs::path("slangc");
         const fs::path log = cache / ("slangc_" + key + ".log");
-        const std::string cmd = slangc.string() + " " + src.string() + " -target spirv -profile spirv_1_6 -entry main -O3 " + defs + " -o " +
-                                out.string() + " > " + log.string() + " 2>&1";   // (no spaces in these paths)
-        if (std::system(cmd.c_str()) != 0 || !fs::exists(out)) Die("slangc failed for " + key + " (see " + log.string() + ")");
+        std::vector<fs::path> a = {src, "-target", "spirv", "-profile", "spirv_1_6", "-entry", "main", "-O3"};
+        { std::istringstream ss(defs); std::string d; while (ss >> d) a.push_back(d); }
+        a.push_back("-o"); a.push_back(out);
+        const int rc = RunTool(slangc, a, log);
+        if (rc != 0 || !fs::exists(out))
+            Die("no SPIR-V of the cm kernel " + key + ": " + (rc == -1 ? "could not start " + slangc.string() + " (set SLANGC)" : "slangc failed, see " + log.string()) +
+                "; build_spv.py --cm builds these kernels ahead of time");
         fs::remove(log);
         return out;
-#else
-        (void)defs;
-        Die("missing " + out.string() + " (the cm network compiles on Windows; lavapipe has no matrix units anyway)");
-        return out;
-#endif
 #endif
     }
 
     // xinMem (--nn-alias): the tensors not alive at the first layer live in the memory of the passes' xin buffer, which is
     // dead once the first layer has read it (first fit by lifetime; Phase 4 completion criterion 3, VRAM); those alive at the
     // first layer live in scratch[p], the rest of the previous state region of parity p after raw (4-3 VRAM)
-    CmNet(Vk& vk, VkBuffer xin, const VkBuffer raw[2], const fs::path& ref, const std::map<std::string, std::vector<int>>& tiles, bool dbgOob,
+    CmNet(Vk& vk, VkBuffer xin, const VkBuffer raw[2], const fs::path& ref, const TileMap& tiles, const std::string& tilesAre, bool dbgOob,
           uint32_t maxSmem, const fs::path& spvDir, bool k16_, bool sg32_, const VBuf* xinMem = nullptr, const VBuf* scratch = nullptr)
-        : v(vk), debugOob(dbgOob), k16(k16_), sg32(sg32_) {
+        : v(vk), debugOob(dbgOob), k16(k16_), sg32(sg32_), tileText(tilesAre) {
         const VkBufferUsageFlags SB = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         // weights fp16 [chunk][tap][KC][COUT] (B[k][n] = w[n][chunk * KC + k][tap]), each layer 16-byte aligned; biases fp32.
         // k16: the input channels padded to a multiple of 16 (chunks of CINP / 16) with zero weights
         const NetWeights nw(ref);
+        weightsFnv = nw.fnv;
         std::vector<uint16_t> w16; std::vector<float> b32;
         for (const LayerDef& Ld : L) {
-            const int kc = KcOf(Ld), taps = Ld.ks * Ld.ks, cinp = Up(Ld.cin, kc);
+            const int kc = KcOf(Ld, k16), taps = Ld.ks * Ld.ks, cinp = Up(Ld.cin, kc);
             if (Ld.c1 % kc) Die(std::string("cm: ") + Ld.name + ": the upsampled channels are not a multiple of the chunk");
             const float* W = nw.W(Ld);
             while (w16.size() % 8) w16.push_back(0);
@@ -668,27 +784,12 @@ struct CmNet : NetBase {
         for (Launch& l : P) {
             const LayerDef& Ld = L[l.layer];
             const TensorDef& to = T[Ld.out];
-            const int kc = KcOf(Ld);
-            TileCM t = DefaultTileCM(Ld, to);
-            auto it = tiles.find(Ld.name);
-            if (it != tiles.end()) {
-                const auto& a = it->second;
-                if (a.size() < 4) Die(std::string("--nn-tile ") + Ld.name + ": tw,th,wm,coutg[,dbuf]");
-                t = {a[0], a[1], a[2], a[3], a.size() > 4 ? a[4] : 1};
-                tileUsed[Ld.name] = true; tilesSet++;
-            }
-            // as misfit() of nn_run_vk.cpp; k16: the matrix columns cg = coutg rounded up to 16 (the extra ones are zero)
-            const int nn = NnOf(Ld, t.coutg), cg = Up(t.coutg, nn), cinp = Up(Ld.cin, kc), hn = (l.head >= 0 && k16) ? 16 : 8;
-            if (t.tw < 16 || t.tw % 16 || t.th < 1 || t.wm < 1 || ((t.tw / 16) * t.th) % t.wm || t.coutg < 8 || t.coutg % 8 || Ld.cout % t.coutg ||
-                (!k16 && t.coutg % nn) || (l.head >= 0 && t.coutg != 16) || t.dbuf < 0 || t.dbuf > 1 || 32 * t.wm > 1024)
-                Die(std::string("cm tile does not fit ") + Ld.name + " (shape)");
-            {
-                const int iw = (t.tw - 1) * Ld.stride + Ld.ks, ih = (t.th - 1) * Ld.stride + Ld.ks, mw = (t.tw / 16) * t.th / t.wm;
-                const long long mainU4 = (1LL + t.dbuf) * ((long long)iw * ih * (kc / 8) + (long long)Ld.ks * Ld.ks * kc * (cg / 8));
-                const long long warpU4 = (long long)mw * 16 * cg / 4 + (l.head >= 0 ? (long long)mw * 16 * 2 + (long long)mw * 16 * hn / 4 : 0);
-                const long long epiU4 = t.wm * warpU4 + (l.head >= 0 ? 16LL * hn / 8 : 0);
-                if (16 * std::max(mainU4, epiU4) > (long long)maxSmem) Die(std::string("cm tile does not fit ") + Ld.name + " (groupshared)");
-            }
+            const int kc = KcOf(Ld, k16);
+            const TileCM t = TileOf(Ld, to, tiles);
+            if (tiles.count(Ld.name)) tileUsed[Ld.name] = true;
+            const std::string why = Misfit(Ld, t, k16, l.head >= 0, maxSmem);
+            if (!why.empty()) Die(why);
+            const int nn = NnOf(Ld, t.coutg, k16), cg = Up(t.coutg, nn), cinp = Up(Ld.cin, kc), hn = (l.head >= 0 && k16) ? 16 : 8;
             char d[512];
             std::snprintf(d, sizeof d, "-DCIN=%d -DC1=%d -DCOUT=%d -DSTRIDE=%d -DKS=%d -DACT=%d -DOUTF32=%d", Ld.cin, Ld.c1, Ld.cout, Ld.stride, Ld.ks,
                           Ld.act, Ld.outf32);
@@ -785,8 +886,7 @@ struct CmNet : NetBase {
     }
 };
 
-int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
+static int Run(int argc, char** argv) {
     std::string device = "llvmpipe", variant = "x32", jsonOut, sceneOnly, framesArg = "1,2,3,16,17,64";
     fs::path dumpO, dumpStab;
     bool stab = false;
@@ -799,77 +899,71 @@ int main(int argc, char** argv) {
 #else
     fs::path ref = "ref";
 #endif
-    fs::path spv = fs::path(__FILE__).parent_path() / "_build" / "spv";
+    fs::path spv = fs::u8path(__FILE__).parent_path() / "_build" / "spv";   // (UTF-8: /utf-8)
 #endif
     bool check = false, allowGpu = false, validation = false, loop = false, splitP2 = false, nnAlias = false, plainGpu = false, probe = false;
     bool forceSg32 = false;
-    int timeSets = 0, timePer = 25, timeFrame = 2, loopFrames = 64;
-    std::string timeScene = "10048", netArg, cmShapes = "auto";
-    std::map<std::string, std::vector<int>> nnTiles;
+    int timeSets = 0, timePer = 25, timeFrame = 2, loopFrames = 64, resetTest = 0;
+    std::string timeScene, netArg, cmShapes = "auto";   // timeScene "": pass_host.h DriveCfg
+    TileMap nnTiles = TunedTiles();
+    std::string tileText = "tuned tiles";   // for the network's description
+    int tilesByHand = 0;
+    bool tilesGiven = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+        auto val = [&] { return ArgValue(argc, argv, i); };
         if (a == "--check") check = true;
         else if (a == "--loop") loop = true;
-        else if (a == "--net") netArg = argv[++i];
-        else if (a == "--cm-shapes") cmShapes = argv[++i];   // auto | mixed (16x16x16, 16x8x16, 16x8x8) | k16 (16x16x16 only)
+        else if (a == "--net") netArg = val();
+        else if (a == "--cm-shapes") cmShapes = val();   // auto | mixed (16x16x16, 16x8x16, 16x8x8) | k16 (16x16x16 only)
         else if (a == "--plain-gpu") plainGpu = true;         // no longer needed (the plain network runs on Vulkan GPUs since 2026-12-16)
         else if (a == "--probe") probe = true;   // print what the device offers and what auto would choose; run nothing
-        else if (a == "--nn-upto") gNnUpto = (size_t)std::atoi(argv[++i]);
+        else if (a == "--nn-upto") gNnUpto = (size_t)std::atoi(val());
         else if (a == "--cm-require-sg32") forceSg32 = true;   // test: require 32 through subgroup size control even where it is the default
-        else if (a == "--nn-tile-preset") {
-            // the tiles of the 4-1 sweep on the RTX 5070 (docs/openrr_p4/nn_cm_sweep_best.json), the production network's
-            std::string p = argv[++i];
-            if (p != "5070") Die("--nn-tile-preset 5070");
-            const char* best[] = {"inc.convs.0=32,8,8,8,1", "down.0.0=16,4,4,16,1", "down.0.2.convs.0=32,4,4,16,0", "down.0.2.convs.1=32,4,4,16,0",
-                                  "down.1.0=16,4,4,32,0", "down.1.2.convs.0=16,8,8,16,1", "down.1.2.convs.1=16,8,8,16,1", "down.2.0=16,4,4,32,0",
-                                  "down.2.2.convs.0=32,4,4,16,0", "down.2.2.convs.1=32,4,4,16,0", "down.3.0=16,2,2,32,1", "down.3.2.convs.0=16,4,4,16,1",
-                                  "down.3.2.convs.1=16,4,4,16,1", "up.0.convs.0=16,8,4,16,1", "up.0.convs.1=32,4,4,16,0", "up.1.convs.0=16,8,4,32,1",
-                                  "up.1.convs.1=16,8,8,16,1", "up.2.convs.0=16,8,4,16,1", "up.2.convs.1=32,4,4,16,0", "up.3.convs.0=32,4,4,16,0"};
-            for (const char* s0 : best) {
-                std::string s = s0; auto eq = s.find('=');
-                std::vector<int> t; std::stringstream ss(s.substr(eq + 1)); std::string x;
-                while (std::getline(ss, x, ',')) t.push_back(std::atoi(x.c_str()));
-                nnTiles[s.substr(0, eq)] = t;
-            }
+        else if (a == "--nn-tile-preset") {   // 5070: TunedTiles, the default since 2027-01-01; untuned: DefaultTileCM
+            std::string p = val();
+            if (p == "5070") nnTiles = TunedTiles();
+            else if (p == "untuned") nnTiles.clear();
+            else Die("--nn-tile-preset 5070|untuned");
+            tileText = p == "untuned" ? "untuned tiles" : "tuned tiles";
+            tilesByHand = 0; tilesGiven = true;
         }
-        else if (a == "--nn-tile") {
-            std::string s = argv[++i]; auto eq = s.find('=');
-            if (eq == std::string::npos) Die("--nn-tile name=tw,th,wm,coutg[,dbuf]");
-            std::vector<int> t; std::stringstream ss(s.substr(eq + 1)); std::string x;
-            while (std::getline(ss, x, ',')) t.push_back(std::atoi(x.c_str()));
-            nnTiles[s.substr(0, eq)] = t;
-        }
-        else if (a == "--loop-frames") loopFrames = std::atoi(argv[++i]);
-        else if (a == "--ref") ref = argv[++i];
-        else if (a == "--scene") sceneOnly = argv[++i];
-        else if (a == "--frames") framesArg = argv[++i];
-        else if (a == "--spv") spv = argv[++i];
-        else if (a == "--variant") variant = argv[++i];
-        else if (a == "--device") device = argv[++i];
+        else if (a == "--nn-tile") { AddTile(nnTiles, val()); tilesByHand++; tilesGiven = true; }
+        else if (a == "--loop-frames") loopFrames = std::atoi(val());
+        else if (a == "--reset-test") resetTest = std::atoi(val());   // 2027-01-01: flags 32 against a fresh start (pass_host.h)
+        else if (a == "--ref") ref = val();
+        else if (a == "--scene") sceneOnly = val();
+        else if (a == "--frames") framesArg = val();
+        else if (a == "--spv") spv = val();
+        else if (a == "--variant") variant = val();
+        else if (a == "--device") device = val();
         else if (a == "--allow-gpu") allowGpu = true;
         else if (a == "--validation") validation = true;
-        else if (a == "--time") timeSets = std::atoi(argv[++i]);
-        else if (a == "--time-per") timePer = std::atoi(argv[++i]);
+        else if (a == "--time") timeSets = std::atoi(val());
+        else if (a == "--time-per") timePer = std::atoi(val());
         else if (a == "--time-split-p2") splitP2 = true;
         else if (a == "--nn-alias") nnAlias = true;
-        else if (a == "--time-scene") timeScene = argv[++i];
-        else if (a == "--time-frame") timeFrame = std::atoi(argv[++i]);
-        else if (a == "--json") jsonOut = argv[++i];
-        else if (a == "--dump-o") dumpO = argv[++i];   // 4-6 M4: every loop frame's O and s (pass_host.h DriveCfg::dumpO)
+        else if (a == "--time-scene") timeScene = val();
+        else if (a == "--time-frame") timeFrame = std::atoi(val());
+        else if (a == "--json") jsonOut = val();
+        else if (a == "--dump-o") dumpO = val();   // 4-6 M4: every loop frame's O and s (pass_host.h DriveCfg::dumpO)
         else if (a == "--stab") stab = true;           // 2026-12-10: the display stabilizer p8_stab (DriveCfg::stab)
-        else if (a == "--dump-stab") dumpStab = argv[++i];   // its per-frame inputs and output for adaptive_spp stabcheck
+        else if (a == "--dump-stab") dumpStab = val();   // its per-frame inputs and output for adaptive_spp stabcheck
         else Die("unknown argument " + a);
     }
-    if (!check && !loop && timeSets <= 0 && !probe)
-        Die("usage: pass_run [--probe] [--check] [--loop [--loop-frames 64]] [--time SETS [--time-per 25] [--time-scene 10048] [--time-frame 2]] [--ref dir] [--scene id] "
-            "[--frames 1,2] [--spv dir] [--variant auto|x32|prod|dbg|dbg16|p32|sall] [--net auto|plain|cm [--cm-shapes auto|mixed|k16] "
-            "[--nn-tile name=tw,th,wm,coutg[,dbuf] | --nn-tile-preset 5070]... [--nn-alias]] "
-            "[--device auto|llvmpipe|5070] [--allow-gpu] [--validation] [--json out.json] [--dump-o dir] [--stab [--dump-stab dir]]");
+    if (tilesByHand) tileText += ", " + std::to_string(tilesByHand) + " with --nn-tile";
+    std::printf("RAVEN RR %s, Vulkan runner\n", RAVEN_RR_RELEASE);
+    if (!check && !loop && timeSets <= 0 && !probe && resetTest <= 0)
+        Die(std::string("usage: pass_run [--probe] [--check [--frames 1,2]] [--loop [--loop-frames 64]] [--reset-test 10] "
+            "[--time SETS [--time-per 25] [--time-scene id] [--time-frame 2] [--time-split-p2]] [--ref dir] [--scene id] "
+            "[--spv dir] [--variant auto|x32|prod|dbg|dbg16|p32|sall] [--net auto|plain|cm [--cm-shapes auto|mixed|k16] [--cm-require-sg32] "
+            "[--nn-tile name=tw,th,wm,coutg[,dbuf] | --nn-tile-preset 5070|untuned]... [--nn-alias] [--nn-upto N]] [--stab [--dump-stab dir]] "
+            "[--device auto|llvmpipe|5070] [--allow-gpu] [--validation] [--json out.json] [--dump-o dir]") + RC_HELP);
     if (!netArg.empty() && netArg != "plain" && netArg != "cm" && netArg != "auto") Die("--net auto|plain|cm");
     if (cmShapes != "auto" && cmShapes != "mixed" && cmShapes != "k16") Die("--cm-shapes auto|mixed|k16");
     bool cmNet = netArg == "cm";   // --net auto: decided by what the device offers (below)
     if (cmNet && (variant == "x32" || variant == "dbg")) Die("the cm network has fp16 tensors: use --variant prod or dbg16");
-    if (!nnTiles.empty() && netArg == "plain") Die("--nn-tile is for --net cm");
+    if (tilesGiven && netArg == "plain") Die("--nn-tile is for --net cm");
     std::vector<int> frames;
     { std::stringstream ss(framesArg); std::string x; while (std::getline(ss, x, ',')) frames.push_back(std::atoi(x.c_str())); }
 
@@ -945,7 +1039,7 @@ int main(int argc, char** argv) {
     if (pp.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && !allowGpu && !probe)
         Die("refusing a GPU (" + v.name + ") without --allow-gpu: new kernels run on the CPU implementation first");
     if (pp.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && variant.rfind("dbg", 0) == 0 && !(validation && haveLayer))
-        Die("the first GPU run of new kernels goes with the validation layer (--validation; Phase 4-1 safety rules)");
+        Die("the dbg variants on a GPU go with the validation layer (--validation)");
     v.tsNs = pp.limits.timestampPeriod;
     vkGetPhysicalDeviceMemoryProperties(v.pd, &v.mp);
     uint32_t nqf = 0; vkGetPhysicalDeviceQueueFamilyProperties(v.pd, &nqf, nullptr);
@@ -1018,9 +1112,11 @@ int main(int argc, char** argv) {
         }
     }
     const bool fp16ok = f11.storageBuffer16BitAccess && f11.uniformAndStorageBuffer16BitAccess && f12.shaderFloat16;
-    // subgroups of 32 for the cm kernel
+    // subgroups of 32 for the cm kernel. Required through subgroup size control where the default is another size, and
+    // (2027-01-01) where the device has several sizes: with SPIR-V 1.6 the driver may pick any of them for a kernel that asks for none
     bool sg32 = false, sgOk = sgp.subgroupSize == 32;
-    if ((!sgOk || forceSg32) && api13 && f13.subgroupSizeControl && f13.computeFullSubgroups && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
+    const bool sgVaries = api13 && p13.minSubgroupSize != p13.maxSubgroupSize;
+    if ((!sgOk || sgVaries || forceSg32) && api13 && f13.subgroupSizeControl && f13.computeFullSubgroups && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
         (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) && p13.maxComputeWorkgroupSubgroups >= 8)
         sgOk = sg32 = true;
     std::string cmWhy;   // why the cm network cannot run here (empty: it can)
@@ -1032,11 +1128,31 @@ int main(int argc, char** argv) {
     else if (!shape16) cmWhy = "no 16x16x16 fp16 x fp16 -> fp32 shape";
     else if (cmShapes == "mixed" && !(shape168 && shape1688)) cmWhy = "--cm-shapes mixed: no 16x8x16 / 16x8x8 shapes";
     else if (!sgOk) cmWhy = "subgroup size " + std::to_string(sgp.subgroupSize) + " and 32 cannot be required";
-    else k16 = cmShapes == "k16" || (cmShapes == "auto" && !(shape168 && shape1688));
+    else {
+        k16 = cmShapes == "k16" || (cmShapes == "auto" && !(shape168 && shape1688));
+        cmWhy = CmNet::Misfit(nnTiles, k16, pp.limits.maxComputeSharedMemorySize);
+    }
     std::printf("device offers: subgroup %u (control %s, %u..%u), fp16 %s, int16 %s, cooperative matrix %s (16x16x16 %d, 16x8x16 %d, 16x8x8 %d)\n",
                 sgp.subgroupSize, api13 && f13.subgroupSizeControl ? "yes" : "no", api13 ? p13.minSubgroupSize : 0, api13 ? p13.maxSubgroupSize : 0,
                 fp16ok ? "yes" : "no", f2.features.shaderInt16 ? "yes" : "no", haveCm && cmf.cooperativeMatrix ? "yes" : "no", (int)shape16, (int)shape168,
                 (int)shape1688);
+    // what every version needs (2027-01-01): the passes, and the plain network, which every choice may end with; neither uses
+    // a subgroup operation
+    {
+        uint32_t smem = PASSES_SMEM;
+        const auto T = NetTensors();
+        for (const LayerDef& Ld : NetLayers()) smem = std::max(smem, (uint32_t)PlainSmem(Ld, DefaultTile(Ld, T[Ld.out], true)));
+        std::string no;
+        auto need = [&](const char* what, uint32_t want, uint32_t have) {
+            if (have < want) no += (no.empty() ? "" : "; ") + std::string(what) + " " + std::to_string(want) + " (it has " + std::to_string(have) + ")";
+        };
+        if (!api13) no = "Vulkan 1.3 (it has " + std::to_string(VK_API_VERSION_MAJOR(pp.apiVersion)) + "." + std::to_string(VK_API_VERSION_MINOR(pp.apiVersion)) + "; the shaders are SPIR-V 1.6)";
+        need("maxComputeSharedMemorySize", smem, pp.limits.maxComputeSharedMemorySize);
+        need("maxComputeWorkGroupInvocations", PASSES_THREADS, pp.limits.maxComputeWorkGroupInvocations);
+        need("maxComputeWorkGroupSize x", PASSES_THREADS, pp.limits.maxComputeWorkGroupSize[0]);
+        need("maxPerStageDescriptorStorageBuffers", N_BIND, pp.limits.maxPerStageDescriptorStorageBuffers);
+        if (!no.empty()) Die(v.name + " cannot run RAVEN RR on Vulkan, which needs " + no);
+    }
     if (variant == "auto") {
         // prod (fp16 where 4-3 put it) when the device has fp16 storage and arithmetic (+ int16 for a plain fp16 network)
         const bool plainNeedsInt16 = netArg == "plain" || (netArg == "auto" && !cmWhy.empty());
@@ -1053,46 +1169,60 @@ int main(int argc, char** argv) {
     } else if (cmNet && !cmWhy.empty()) Die("--net cm: " + cmWhy);
     if (!cmNet) { k16 = false; sg32 = false; }
     if (cmNet && (variant == "x32" || variant == "dbg")) Die("the cm network has fp16 tensors: use --variant prod or dbg16");
-    if (!cmNet && !nnTiles.empty() && netArg == "auto") { std::printf("(the --nn-tile settings are for the cm network: not used)\n"); nnTiles.clear(); }
+    if (!cmNet && tilesGiven && netArg == "auto") std::printf("(the --nn-tile settings are for the cm network: not used)\n");
     if (!cmNet && nnAlias && netArg == "auto") { std::printf("(--nn-alias is for the cm network: not used)\n"); nnAlias = false; }
-    const bool plainHalf = !netArg.empty() && !cmNet && half;
-    if (plainHalf && !f2.features.shaderInt16) Die("the plain fp16 network needs int16 (use --variant x32)");
+    const bool netHalf = (!netArg.empty() || loop || resetTest > 0) && half;   // an fp16 network runs, of either kind
+    if (netHalf && !f2.features.shaderInt16) Die("the fp16 networks need int16 (use --variant x32)");
     std::printf("using: %s, variant %s\n", v.name.c_str(), variant.c_str());
     if (probe) { std::printf("probe only: nothing created, nothing run\n"); return 0; }
-    const bool useRb2 = (cmNet || gpuDev) && haveRb2 && f2.features.robustBufferAccess && rb2.robustBufferAccess2;
-    VkPhysicalDeviceRobustness2FeaturesEXT erb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
-    erb.robustBufferAccess2 = VK_TRUE;
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR ecm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-    ecm.cooperativeMatrix = VK_TRUE;
-    VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    e13.subgroupSizeControl = VK_TRUE; e13.computeFullSubgroups = VK_TRUE;
-    VkPhysicalDeviceVulkan12Features e12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    e12.shaderFloat16 = half ? VK_TRUE : VK_FALSE;
-    if (cmNet) { e12.vulkanMemoryModel = VK_TRUE; e12.vulkanMemoryModelDeviceScope = VK_TRUE; }
-    {
-        void** et = &e12.pNext;
-        if (sg32) { *et = &e13; et = &e13.pNext; }
-        if (cmNet) { *et = &ecm; et = &ecm.pNext; }
-        if (useRb2) { *et = &erb; et = &erb.pNext; }
+    // --net auto (2027-01-01): the matrix-unit version is offered but cannot be created here (the device, a kernel's SPIR-V or a
+    // pipeline): the plain one instead, with one line; an explicit --net cm stops with the error
+    auto toPlain = [&](const std::string& why) {
+        std::printf("network: auto -> plain after all, the matrix-unit version cannot be created here: %s\n", why.c_str());
+        cmNet = k16 = sg32 = nnAlias = false;
+    };
+    auto createDevice = [&]() -> VkResult {   // with what the chosen version uses
+        const bool useRb2 = (cmNet || gpuDev) && haveRb2 && f2.features.robustBufferAccess && rb2.robustBufferAccess2;
+        VkPhysicalDeviceRobustness2FeaturesEXT erb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+        erb.robustBufferAccess2 = VK_TRUE;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR ecm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        ecm.cooperativeMatrix = VK_TRUE;
+        VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        e13.subgroupSizeControl = VK_TRUE; e13.computeFullSubgroups = VK_TRUE;
+        VkPhysicalDeviceVulkan12Features e12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        e12.shaderFloat16 = half ? VK_TRUE : VK_FALSE;
+        if (cmNet) { e12.vulkanMemoryModel = VK_TRUE; e12.vulkanMemoryModelDeviceScope = VK_TRUE; }
+        {
+            void** et = &e12.pNext;
+            if (sg32) { *et = &e13; et = &e13.pNext; }
+            if (cmNet) { *et = &ecm; et = &ecm.pNext; }
+            if (useRb2) { *et = &erb; et = &erb.pNext; }
+        }
+        VkPhysicalDeviceVulkan11Features e11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        e11.storageBuffer16BitAccess = half ? VK_TRUE : VK_FALSE; e11.uniformAndStorageBuffer16BitAccess = half ? VK_TRUE : VK_FALSE;
+        e11.pNext = &e12;
+        VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        e2.features.robustBufferAccess = f2.features.robustBufferAccess;
+        if (netHalf) e2.features.shaderInt16 = VK_TRUE;
+        e2.pNext = &e11;
+        std::printf("robust buffer access: %s%s\n", f2.features.robustBufferAccess ? "on" : "not supported", useRb2 ? " (+ robustness2)" : "");
+        std::vector<const char*> devExts;
+        if (cmNet) devExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        if (useRb2) devExts.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qci.queueFamilyIndex = v.qf; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        dci.pNext = &e2; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = (uint32_t)devExts.size(); dci.ppEnabledExtensionNames = devExts.data();
+        return vkCreateDevice(v.pd, &dci, nullptr, &v.dev);
+    };
+    VkResult made = createDevice();
+    if (made != VK_SUCCESS && cmNet && netArg == "auto") {
+        toPlain("vkCreateDevice: " + std::to_string((int)made));
+        made = createDevice();
     }
-    VkPhysicalDeviceVulkan11Features e11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
-    e11.storageBuffer16BitAccess = half ? VK_TRUE : VK_FALSE; e11.uniformAndStorageBuffer16BitAccess = half ? VK_TRUE : VK_FALSE;
-    e11.pNext = &e12;
-    VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    e2.features.robustBufferAccess = f2.features.robustBufferAccess;
-    if (cmNet || plainHalf) e2.features.shaderInt16 = VK_TRUE;
-    e2.pNext = &e11;
-    std::printf("robust buffer access: %s%s\n", f2.features.robustBufferAccess ? "on" : "not supported", useRb2 ? " (+ robustness2)" : "");
-    std::vector<const char*> devExts;
-    if (cmNet) devExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
-    if (useRb2) devExts.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    qci.queueFamilyIndex = v.qf; qci.queueCount = 1; qci.pQueuePriorities = &prio;
-    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.pNext = &e2; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = (uint32_t)devExts.size(); dci.ppEnabledExtensionNames = devExts.data();
-    VKC(vkCreateDevice(v.pd, &dci, nullptr, &v.dev));
+    VkCheck(made, "vkCreateDevice", __LINE__);
     vkGetDeviceQueue(v.dev, v.qf, 0, &v.q);
     VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; cpi.queueFamilyIndex = v.qf;
@@ -1105,8 +1235,8 @@ int main(int argc, char** argv) {
 
     // ---------------------------------------------------------------- the runs (pass_host.h Drive)
     DriveCfg c;
-    c.check = check; c.loop = loop; c.splitP2 = splitP2; c.nnAlias = nnAlias;
-    c.timeSets = timeSets; c.timePer = timePer; c.timeFrame = timeFrame; c.loopFrames = loopFrames;
+    c.check = check; c.loop = loop; c.splitP2 = splitP2; c.nnAlias = nnAlias; c.partNet = gNnUpto != SIZE_MAX;
+    c.timeSets = timeSets; c.timePer = timePer; c.timeFrame = timeFrame; c.loopFrames = loopFrames; c.resetTest = resetTest;
     c.timeScene = timeScene; c.netArg = netArg; c.variant = variant; c.jsonOut = jsonOut; c.sceneOnly = sceneOnly;
     c.frames = frames; c.ref = ref; c.dumpO = dumpO;
     c.stab = stab; c.dumpStab = dumpStab;
@@ -1120,17 +1250,31 @@ int main(int argc, char** argv) {
     };
     std::function<NetBase*(PassesCore<Vk, VBuf>&)> makeNet = [&](PassesCore<Vk, VBuf>& P) -> NetBase* {
         // 4-1 (2026-12-06): the plain kernel's first Vulkan run lost the RTX 5070 at down.2.0 (VK_ERROR_DEVICE_LOST). Since
-        // 2026-12-16 build_spv.py compiles the layers with PX 1 from nn_conv_nosmem.slang on Vulkan (no shared memory), and the
-        // plain network runs on Vulkan GPUs again (5070: 8 scenes x 64 frames, validation and DEBUGOOB clean); --plain-gpu is
-        // accepted and does nothing
+        // 2026-12-16 those layers use PX 2 tiles on Vulkan (nn_net.h DefaultTile), and the plain network runs on Vulkan GPUs
+        // again (5070: 8 scenes x 64 frames, validation and DEBUGOOB clean); --plain-gpu is accepted and does nothing
         (void)plainGpu; (void)devType;
         const VkBuffer raws[2] = {P.rawP[0].b, P.rawP[1].b};
-        if (cmNet) return new CmNet(v, P.b[B_XIN].b, raws, ref, nnTiles, P.debugOob, maxSmem, spv, k16, sg32, nnAlias ? &P.b[B_XIN] : nullptr,
-                                    nnAlias ? P.scratch : nullptr);
+        if (cmNet) {
+            try {
+                return new CmNet(v, P.b[B_XIN].b, raws, ref, nnTiles, tileText, P.debugOob, maxSmem, spv, k16, sg32, nnAlias ? &P.b[B_XIN] : nullptr,
+                                 nnAlias ? P.scratch : nullptr);
+            } catch (const VkLost&) { throw; }
+            catch (const std::exception& e) {
+                if (netArg != "auto") throw;
+                toPlain(e.what());   // (what it had allocated stays until the end: its weights and, without --nn-alias, its tensors)
+            }
+        }
         if (nnAlias) Die("--nn-alias needs --net cm");
         return new PlainNet(v, P.x32, P.b[B_XIN].b, raws, ref, spv, P.debugOob);
     };
     const int rc = Drive<Vk, VBuf>(v, c, makePasses, makeNet);
     vkDeviceWaitIdle(v.dev);
     return rc;
+}
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    try { return Run(argc, argv); }
+    catch (const VkLost& e) { std::fprintf(stderr, "%s\n", e.what()); return RC_DEVICE_LOST; }
+    catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return RC_CANNOT_RUN; }
 }

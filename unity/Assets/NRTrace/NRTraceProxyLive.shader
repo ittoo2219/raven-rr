@@ -1,21 +1,26 @@
-// Phase 7: proxy material for the own path tracer (NRTrace.raytrace). One proxy per HDRP/Lit material, with the
-// properties copied by AgentScripts/NRTrace.cs. Only a ray tracing pass ("NRTrace"): never rasterised.
-// Approximations: no normal / detail maps (interpolated vertex normals), UV0 only, no subsurface / translucency,
-// transparent surfaces: alpha-stochastic (no refraction) or, with refraction, passed through.
-Shader "Hidden/NR/TraceProxy"
+// NRTraceProxyLive (2027-01-01, RAVEN RR 0.1.1): the proxy material of the HDRP pass's tracer (NRTraceLive.raytrace). One proxy per
+// scene material, its properties copied by OpenRRIndirectPass.MakeProxy. Started from NRTraceProxy.shader, which stays as it
+// is (the training captures were made with it). New here: the emission map, Unlit materials with their texture, and the
+// emission exposure weight taken with HDRP's live exposure (an emitter that HDRP keeps at the same brightness on screen
+// changes its physical light when the exposure changes).
+// Only a ray tracing pass ("NRTrace"): never rasterised. Approximations: no normal / detail maps (interpolated vertex
+// normals), UV0 only, no subsurface / translucency; transparent surfaces: alpha-stochastic (no refraction) or, with
+// refraction, passed through.
+Shader "Hidden/NR/TraceProxyLive"
 {
     Properties
     {
         _BaseColor("Base Color", Color) = (1, 1, 1, 1)
         _BaseColorMap("Base Map", 2D) = "white" {}
         _MaskMap("Mask Map", 2D) = "white" {}
+        _EmissiveColorMap("Emissive Map", 2D) = "white" {}
         _Metallic("Metallic", Float) = 0
         _Smoothness("Smoothness", Float) = 0.5
         _MetallicRemap("Metallic remap", Vector) = (0, 1, 0, 0)
         _SmoothnessRemap("Smoothness remap", Vector) = (0, 1, 0, 0)
         _AORemap("AO remap", Vector) = (0, 1, 0, 0)
         [HDR] _EmissiveColor("Emissive", Color) = (0, 0, 0, 0)
-        _EmissiveParams("Emissive params (rcp-exposure weight, albedo affects)", Vector) = (1, 0, 0, 0)
+        _EmissiveParams("Emissive params (exposure weight, albedo affects)", Vector) = (1, 0, 0, 0)
         _TransmittanceColor("Transmittance", Color) = (1, 1, 1, 1)
         _AlphaCutoff("Alpha cutoff", Float) = 0.5
         _Flags("Flags", Float) = 0
@@ -32,23 +37,31 @@ Shader "Hidden/NR/TraceProxy"
             #include "UnityRayTracingMeshUtils.cginc"
             #include "NRTraceCommon.hlsl"
 
+            #define NR_MAT_EMISSIVEMAP  16u     // _EmissiveColorMap is used
+            #define NR_MAT_UNLIT        32u     // HDRP/Unlit: no reflection; base colour x map is the brightness on screen
+            #define NR_MAT_EMISSIVEBASE 64u     // the emission map uses the base map's tiling
+
             Texture2D _BaseColorMap;
             SamplerState sampler_BaseColorMap;
             Texture2D _MaskMap;
             SamplerState sampler_MaskMap;
+            Texture2D _EmissiveColorMap;
+            SamplerState sampler_EmissiveColorMap;
+            Texture2D<float4> _ExposureTexture;      // HDRP's live pre-exposure multiplier at (0, 0).x (global)
 
             cbuffer UnityPerMaterial
             {
             float4 _BaseColor;
             float4 _BaseColorMap_ST;
             float4 _MaskMap_ST;
+            float4 _EmissiveColorMap_ST;
             float _Metallic;
             float _Smoothness;
             float4 _MetallicRemap;
             float4 _SmoothnessRemap;
             float4 _AORemap;
             float4 _EmissiveColor;
-            float4 _EmissiveParams;   // x: emission multiplier (exposure weight folded in on the CPU), y: albedo affects emissive
+            float4 _EmissiveParams;   // x: exposure weight (1: physical, 0: constant brightness on screen), y: albedo affects emissive
             float4 _TransmittanceColor;
             float _AlphaCutoff;
             float _Flags;
@@ -64,8 +77,7 @@ Shader "Hidden/NR/TraceProxy"
                 return uv;
             }
 
-            // texture mip requested by the ray (payload.flags bits 8-11): path vertices away from the camera read a coarser
-            // mip (same mean colour, less memory traffic)
+            // texture mip requested by the ray (payload.flags bits 8-11)
             float4 BaseColor(float2 uv, float lod)
             {
                 return _BaseColor * _BaseColorMap.SampleLevel(sampler_BaseColorMap, uv * _BaseColorMap_ST.xy + _BaseColorMap_ST.zw, lod);
@@ -101,14 +113,29 @@ Shader "Hidden/NR/TraceProxy"
                     smoothness = lerp(_SmoothnessRemap.x, _SmoothnessRemap.y, m.a);
                     ao = lerp(_AORemap.x, _AORemap.y, m.g);   // HDRP's path tracer scales the diffuse lobe by AO
                 }
-                p.albedo = base.rgb * (1.0 - metallic) * ao;
+                bool unlit = (flags & NR_MAT_UNLIT) != 0;
+                p.albedo = unlit ? 0 : saturate(base.rgb) * (1.0 - metallic) * ao;   // (an HDR colour: 1 at most, as in HDRP's G-buffer)
                 p.pad0 = ao;
-                p.layers = InstanceID();   // NRTrace.cs passes the renderer's rendering layer mask as the instance id
-                p.f0 = lerp(float3(0.04, 0.04, 0.04), base.rgb, metallic);
+                p.layers = InstanceID();   // the renderer's rendering layer mask is passed as the instance id
+                p.f0 = unlit ? 0 : lerp(float3(0.04, 0.04, 0.04), saturate(base.rgb), metallic);
                 p.roughness = 1.0 - smoothness;
                 p.normal = n;
                 p.geomNormal = ng;
-                p.emission = _EmissiveColor.rgb * _EmissiveParams.x * lerp(float3(1, 1, 1), base.rgb, _EmissiveParams.y);
+                float3 em = _EmissiveColor.rgb;
+                float w = _EmissiveParams.x;
+                float rcpExp = 1.0;
+                if (w < 1.0 || unlit) rcpExp = 1.0 / max(_ExposureTexture.Load(int3(0, 0, 0)).x, 1e-7);
+                if (max(em.r, max(em.g, em.b)) > 0)
+                {
+                    if (flags & NR_MAT_EMISSIVEMAP)
+                    {
+                        float4 st = (flags & NR_MAT_EMISSIVEBASE) ? _BaseColorMap_ST : _EmissiveColorMap_ST;
+                        em *= _EmissiveColorMap.SampleLevel(sampler_EmissiveColorMap, uv * st.xy + st.zw, lod).rgb;
+                    }
+                    em *= lerp(rcpExp, 1.0, w) * lerp(float3(1, 1, 1), base.rgb, _EmissiveParams.y);
+                }
+                if (unlit) em += base.rgb * rcpExp;
+                p.emission = em;
                 p.hitT = RayTCurrent();
             }
 

@@ -7,6 +7,9 @@ in the production and the DEBUGOOB build. Output: _build/shaders_spv/<key>.spv (
 copies in DIR/cm/ (the release kit, which has no compiler). Every module goes through spirv-val.
 
     py -3.10 -I cm_k16_build.py [--kit <spv dir>] [--mixed]     # --mixed: also the RTX 5070's own (mixed-shape) keys
+
+passes/build_spv.py builds the same modules (both shape sets) into passes/_build/spv/cm, where pass_run looks first
+(2027-01-01); it takes the keys (jobs) and the tools (find_tools) from here.
 """
 import os
 import shutil
@@ -16,11 +19,34 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WB = HERE.parent.parent
-# slangc: $SLANGC, else the copy next to this tree (tools/slang-2026.23.1), else slangc on PATH (the shaders were built
-# with Slang 2026.23.1)
-_SLANG_LOCAL = WB / "tools" / "slang-2026.23.1" / "bin" / "slangc.exe"
-SLANGC = Path(os.environ.get("SLANGC") or (_SLANG_LOCAL if _SLANG_LOCAL.exists() else "slangc"))
-SPIRV_VAL = Path(os.environ["VULKAN_SDK"]) / "Bin" / "spirv-val.exe"
+
+
+def find_tool(name, *dirs):
+    """A command-line tool in one of dirs or on PATH, with and without .exe (this system's own form first); None: not there."""
+    for d in dirs:
+        for n in ((name + ".exe", name) if os.name == "nt" else (name, name + ".exe")):
+            if d and (Path(d) / n).is_file():
+                return Path(d) / n
+    w = shutil.which(name)
+    return Path(w) if w else None
+
+
+def find_tools(spirv=True):
+    """slangc, spirv-val, spirv-opt (the last two None when missing; spirv: say so). slangc: $SLANGC, else the copy next to this tree
+    (tools/slang-2026.23.1), else on PATH; the shaders were built with Slang 2026.23.1. The SPIR-V tools: in the Vulkan SDK
+    ($VULKAN_SDK, Bin on Windows, bin elsewhere), else on PATH (Linux packages: spirv-tools)."""
+    env = os.environ.get("SLANGC")
+    slangc = (Path(env) if Path(env).is_file() else find_tool(env)) if env else find_tool("slangc", WB / "tools" / "slang-2026.23.1" / "bin")
+    if not slangc:
+        sys.exit(f"slangc not found{f' (SLANGC={env})' if env else ''}: install Slang 2026.23.1 and put slangc on PATH, or set SLANGC=<path to slangc>")
+    sdk = os.environ.get("VULKAN_SDK")
+    dirs = [Path(sdk) / "Bin", Path(sdk) / "bin"] if sdk else []
+    val, opt = find_tool("spirv-val", *dirs), find_tool("spirv-opt", *dirs)
+    if spirv and not val:
+        print("WARNING: spirv-val not found (the Vulkan SDK with VULKAN_SDK set, or spirv-tools on PATH): the SPIR-V is not validated")
+    return slangc, val, opt
+
+
 SRC = HERE / "nn_conv_cm.slang"
 CACHE = HERE / "_build" / "shaders_spv"
 
@@ -73,37 +99,44 @@ def key_defs(layer, tile, k16, dbg):
     return key, defs.split()
 
 
-def main():
-    kit = Path(sys.argv[sys.argv.index("--kit") + 1]) / "cm" if "--kit" in sys.argv else None
-    modes = [True, False] if "--mixed" in sys.argv else [True]
-    CACHE.mkdir(parents=True, exist_ok=True)
-    if kit:
-        kit.mkdir(parents=True, exist_ok=True)
-    jobs = {}
+def jobs(modes):
+    """{key: defines} of every module of these shape sets (True: 16x16x16 only, False: mixed), for both tile sets, in the
+    production and the DEBUGOOB build; the keys are the file names that pass_run looks for."""
+    out = {}
     for k16 in modes:
         for tiles in ("default", "5070"):
             for dbg in (False, True):
                 for L in LAYERS:
                     t = PRESET_5070[L[0]] if tiles == "5070" else default_tile(L[3], L[8])
                     k, d = key_defs(L, t, k16, dbg)
-                    jobs[k] = d
+                    out[k] = d
+    return out
+
+
+def main():
+    kit = Path(sys.argv[sys.argv.index("--kit") + 1]) / "cm" if "--kit" in sys.argv else None
+    todo = jobs([True, False] if "--mixed" in sys.argv else [True])
+    slangc, spirv_val, _ = find_tools()
+    CACHE.mkdir(parents=True, exist_ok=True)
+    if kit:
+        kit.mkdir(parents=True, exist_ok=True)
     bad = 0
-    for k, d in sorted(jobs.items()):
+    for k, d in sorted(todo.items()):
         out = CACHE / f"{k}.spv"
         if not (out.exists() and out.stat().st_mtime > SRC.stat().st_mtime):
-            r = subprocess.run([str(SLANGC), str(SRC), "-target", "spirv", "-profile", "spirv_1_6", "-entry", "main", "-O3", *d, "-o", str(out)],
+            r = subprocess.run([str(slangc), str(SRC), "-target", "spirv", "-profile", "spirv_1_6", "-entry", "main", "-O3", *d, "-o", str(out)],
                                capture_output=True, text=True)
             if r.returncode != 0 or not out.exists():
                 print(f"slangc FAILED {k}\n{r.stdout}{r.stderr}")
                 bad += 1
                 continue
-        v = subprocess.run([str(SPIRV_VAL), "--target-env", "vulkan1.3", str(out)], capture_output=True, text=True)
-        ok = v.returncode == 0
+        v = subprocess.run([str(spirv_val), "--target-env", "vulkan1.3", str(out)], capture_output=True, text=True) if spirv_val else None
+        ok = v is None or v.returncode == 0
         bad += not ok
-        print(f"{'ok  ' if ok else 'BAD '} {k}" + ("" if ok else f"\n  {v.stdout}{v.stderr}"))
+        print(f"{'not validated' if v is None else 'ok  ' if ok else 'BAD '} {k}" + ("" if ok else f"\n  {v.stdout}{v.stderr}"))
         if kit and ok:
             shutil.copy2(out, kit / out.name)
-    print(f"{len(jobs)} modules, {bad} problems")
+    print(f"{len(todo)} modules, {bad} problems" + ("" if spirv_val else f", {len(todo) - bad} not validated (no spirv-val)"))
     return 1 if bad else 0
 
 

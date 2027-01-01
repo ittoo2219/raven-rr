@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "../nn/nn_net.h"   // the network's tensors and layers (portable: <string>, <vector>)
+#include "version.h"        // release, model, the weights' hash
 
 namespace fs = std::filesystem;
 
@@ -32,6 +33,20 @@ namespace fs = std::filesystem;
 #else
 static void Die(const std::string& m) { std::fprintf(stderr, "%s\n", m.c_str()); std::exit(1); }
 #endif
+
+// The runners' exit codes (2027-01-01; before, a failed check or loop ended with 0). When several apply: 1 and 3 end the run
+// at once, else the smallest. RC_HELP is part of the usage text
+enum RunnerExit { RC_OK = 0, RC_CANNOT_RUN = 1, RC_LOOP = 2, RC_DEVICE_LOST = 3, RC_CHECK = 4, RC_RESET = 5, RC_REPORTS = 6 };
+static const char* const RC_HELP =
+    "\nexit codes: 0 everything asked for ran and passed; 1 it could not run (arguments, files, frame size, device, API error); "
+    "2 closed loop FAIL; 3 the GPU device was lost; 4 check FAIL; 5 reset test FAIL; 6 out-of-range accesses (dbg variants) or "
+    "validation / debug layer errors";
+
+// the value of the option argv[i]; i moves on to it (2027-01-01; before, an option without its value at the end of the line crashed)
+static const char* ArgValue(int argc, char** argv, int& i) {
+    if (i + 1 >= argc) Die(std::string(argv[i]) + " needs a value");
+    return argv[++i];
+}
 
 // ---------------------------------------------------------------------------------------------------- reference files
 struct Index { std::map<std::string, std::pair<std::vector<int>, size_t>> e; fs::path bin; };
@@ -138,22 +153,44 @@ static Cmp Compare(const std::vector<float>& a, const std::vector<float>& b) {
     }
     return {s / std::max(r, 1e-30), m, nf};
 }
-static long long CountDiff(const std::vector<float>& a, const std::vector<float>& b, double tol) {
+static long long CountDiff(const std::vector<float>& a, const std::vector<float>& b, double tol) {   // (a NaN of ours differs)
     long long n = 0;
-    for (size_t i = 0; i < a.size(); i++) n += std::fabs((double)a[i] - b[i]) > tol ? 1 : 0;
+    for (size_t i = 0; i < a.size(); i++) n += std::fabs((double)a[i] - b[i]) <= tol ? 0 : 1;
     return n;
 }
+// a number of the JSON files: null when it is not finite (JSON has no nan, and a run that went wrong is the one to look at)
+struct Num { double x; };
+static std::ostream& operator<<(std::ostream& o, Num n) { return std::isfinite(n.x) ? o << n.x : o << "null"; }
 
 // ---------------------------------------------------------------------------------------------------- the passes
 struct Params {
-    uint32_t W, H, step, flags;
+    uint32_t W, H, step, flags;              // flags: passes.slang Params
     float tanx, tany, k, c;
     float floor_, lo0, lo1, escTau;
-    float alphaMin, depthCap, zMiss, pad;
+    float alphaMin, depthCap, zMiss;
+    uint32_t shift;                          // PackShift; 0: the optical axis is in the middle of the frame
 };
 static_assert(sizeof(Params) == 64, "push constants");
 
-// the 3-B2 final model's rule and depth input (docs/openrr_p3_b2/final/model_spec.json; features.MISS_Z)
+// an off-centre projection (lens shift, one eye of a stereo pair; 2027-01-01): what is added to the view ray's slopes, so the
+// ray of pixel (x, y) is (a tanx + sx, b tany + sy, -1) with a = 2 (x + 0.5) / W - 1 (to the right) and
+// b = 1 - 2 (y + 0.5) / H (up); two fp16 in one constant
+static uint32_t PackShift(float sx, float sy) {
+    return (uint32_t)F2H(std::isfinite(sx) ? sx : 0.0f) | ((uint32_t)F2H(std::isfinite(sy) ? sy : 0.0f) << 16);
+}
+
+// the network exists for one frame size (nn_net.h), so every other is refused before anything is created
+static void RequireNetSize(long long W, long long H, const std::string& whose = "") {
+    if (W != NET_WIDTH || H != NET_HEIGHT)
+        Die(whose + "frame size " + std::to_string(W) + " x " + std::to_string(H) + " is not supported: RAVEN RR " RAVEN_RR_RELEASE " runs at " +
+            std::to_string(NET_WIDTH) + " x " + std::to_string(NET_HEIGHT) + " only (the network's tables are made for that size)");
+}
+
+// the largest groupshared memory of a pass (bytes) and the threads per group: p2_atrous, footprints of (32 + 4 step) x 12
+// entries of 40 bytes (step 8: 30720), 28 in the split pass of step 16; 32 x 8 threads
+constexpr uint32_t PASSES_SMEM = 96 * 12 * 28, PASSES_THREADS = 256;
+
+// the model's rule and depth input (the same numbers in v1.0 and v1.1)
 static Params BaseParams(uint32_t W, uint32_t H) {
     Params p{};
     p.W = W; p.H = H; p.k = 1.0f; p.c = 0.7f; p.floor_ = 0.03f; p.lo0 = 0.0102919340133667f; p.lo1 = 0.011625498533248901f;
@@ -214,7 +251,7 @@ struct PassesCore {
     long long oobTotal = 0;
     size_t ownBytes = 0;    // inp, outp, dh, dbg
     bool splitP2 = false;   // --time-split-p2: time the 5 A-trous passes as separate steps
-    // 2026-12-10 (v1.1 plan 4-1): the display stabilizer (p8_stab after P7; flags bit 8, and bit 16 once its history is
+    // 2026-12-10 (v1.1 plan 4-1): the display stabilizer (p8_stab after P7; flags 8, and 16 once its history is
     // valid). Its history sb[2] (7 planes fp32 each: S 6, N) alternates with the frame parity like the state; without it the
     // two bindings get a 256-byte placeholder each
     bool stab = false;
@@ -223,6 +260,7 @@ struct PassesCore {
     PassesCore(Dev& d, uint32_t w, uint32_t h, const std::string& variant, bool stab_ = false)
         : v(d), W(w), H(h), N(w * h), x32(variant == "x32" || variant == "dbg"), debugOob(variant.rfind("dbg", 0) == 0),
           st16(variant == "sall"), lt16(variant == "prod" || variant == "dbg16"), nh16(variant == "prod" || variant == "dbg16"), stab(stab_) {
+        RequireNetSize(W, H);   // (the derived classes create their buffers after this)
         base = BaseParams(W, H);
     }
     virtual ~PassesCore() {}
@@ -378,7 +416,7 @@ struct PassesCore {
     uint32_t GY() const { return (H + 3) / 4; }
 
     // the pass groups (also the timing segments): 0 P0, 1 P1, 2 P2 (the 5 A-trous passes; F ends in lightB), 3 P3, 4 P6, 5 P7,
-    // 6 P8 (the display stabilizer: with flags bit 8 only)
+    // 6 P8 (the display stabilizer: with flags 8 only)
     void RecordGroup(int g, const Params& fp) {
         switch (g) {
         case 0: Dispatch("p0_partial", (N + 255) / 256, 1, fp); Dispatch("p0_final", 1, 1, fp); break;
@@ -433,6 +471,7 @@ static_assert(sizeof(NetParams) == 48, "the plain kernel's push constants");
 
 // PyTorch weights (OIHW) and biases, fp32: weights.txt ("name dims... off32 off16") and weights_fp32.bin of the reference
 struct NetWeights {
+    uint64_t fnv = 0;   // of weights_fp32.bin as read (version.h: which model it is)
     std::vector<float> all;
     std::map<std::string, std::pair<std::vector<int>, size_t>> ix;   // name -> shape, float offset
     explicit NetWeights(const fs::path& ref) {
@@ -451,13 +490,21 @@ struct NetWeights {
         if (!fb) Die("cannot open weights_fp32.bin");
         std::vector<char> b((std::istreambuf_iterator<char>(fb)), {});
         all.resize(b.size() / 4); std::memcpy(all.data(), b.data(), all.size() * 4);
+        fnv = Fnv1a64(b.data(), b.size());
+    }
+    // tensor `nm` of n floats: it must be in weights.txt and lie inside the file (a half-copied file was read past its end)
+    const std::pair<std::vector<int>, size_t>& At(const std::string& nm, size_t n) const {
+        auto it = ix.find(nm);
+        if (it == ix.end()) Die("weights.txt: no tensor " + nm);
+        if (it->second.second + n > all.size()) Die("weights_fp32.bin is too short: " + std::to_string(all.size() * 4) + " bytes, " + nm + " ends at " + std::to_string((it->second.second + n) * 4));
+        return it->second;
     }
     const float* W(const LayerDef& Ld) const {
-        auto& [shape, wo] = ix.at(std::string(Ld.name) + ".weight");
+        auto& [shape, wo] = At(std::string(Ld.name) + ".weight", (size_t)Ld.cout * Ld.cin * Ld.ks * Ld.ks);
         if (shape.size() != 4 || shape[0] != Ld.cout || shape[1] != Ld.cin || shape[2] != Ld.ks) Die(std::string("weight shape ") + Ld.name);
         return all.data() + wo;
     }
-    const float* B(const LayerDef& Ld) const { return all.data() + ix.at(std::string(Ld.name) + ".bias").second; }
+    const float* B(const LayerDef& Ld) const { return all.data() + At(std::string(Ld.name) + ".bias", (size_t)Ld.cout).second; }
 };
 
 // Phase 4 completion criterion 3 (VRAM): what Open RR itself allocates in production, by part. The passes' arena as
@@ -506,6 +553,7 @@ struct NetBase {
     virtual size_t OwnTensorBytes() const = 0;                  // the tensors this network allocates itself
     virtual double WeightsMB() const { return -1; }            // the weights as allocated (MB), or -1: the VRAM plan's fp16 count
     long long oobTotal = 0;
+    uint64_t weightsFnv = 0;                                    // of the weight file it was made from (version.h)
 };
 
 // ---------------------------------------------------------------------------------------------------- check
@@ -513,13 +561,28 @@ struct Row { std::string scene; int frame; std::map<std::string, double> m; };
 
 static std::string Fmt(double x) { char s[32]; std::snprintf(s, sizeof s, "%.2e", x); return s; }
 
+// --check's limit for each of its numbers (2027-01-01; before, they were printed and not judged), n values per plane: relative
+// and absolute errors as the closed loop's criterion (fp32 1e-4, fp16 5e-3), the thresholds' flips as a share of the
+// values. At least twice the worst value measured so far (RTX 5070 on Vulkan and D3D12, WARP, lavapipe)
+static double CheckLimit(const std::string& k, bool f32, double n) {
+    auto has = [&](const char* x) { return k.find(x) != std::string::npos; };
+    if (k == "nonfinite" || k == "oob" || has(" v px")) return 0;
+    if (has("fsp") && !has("maxabs")) return HUGE_VAL;   // a difference of two nearly equal logs: only its absolute error says something
+    if (has("flip px") || has("gate px")) return (f32 ? 1e-4 : 5e-3) * 2 * n;   // diffuse and glossy
+    if (has("flip margin")) return f32 ? 1e-5 : 1e-3;
+    if (has(" dh") && !has("maxabs")) return f32 ? 1e-4 : 5e-2;   // (WARP truncates to fp16: 2.1e-2)
+    return f32 ? 1e-4 : 5e-3;
+}
+
 // ---------------------------------------------------------------------------------------------------- check, loop, timing
 // The runs of both runners (Phase 4-4: moved here from pass_run.cpp's main unchanged, so that D3D12 runs the same checks).
 struct DriveCfg {
     bool check = false, loop = false, splitP2 = false, nnAlias = false;
+    bool partNet = false;         // --nn-upto: an incomplete network, so the closed loop's verdict is not in the exit code
     bool cpuImpl = true;          // a software implementation (lavapipe, WARP): the times say nothing about a GPU
     int timeSets = 0, timePer = 25, timeFrame = 2, loopFrames = 64;
-    std::string timeScene = "10048", netArg, variant, jsonOut, sceneOnly, devName;
+    int resetTest = 0;            // --reset-test K (2027-01-01): flags 32 after K frames against a fresh start, bit for bit
+    std::string timeScene, netArg, variant, jsonOut, sceneOnly, devName;   // timeScene "": 10048 where the reference has it, else the first scene
     std::vector<int> frames;
     fs::path ref;
     bool validation = false;                 // the API's validation (Vulkan layer / D3D12 debug layer) was on
@@ -544,22 +607,31 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
     const std::string& variant = c.variant;
     const bool check = c.check, loop = c.loop, nnAlias = c.nnAlias;
     const int timeSets = c.timeSets, timePer = c.timePer, timeFrame = c.timeFrame, loopFrames = c.loopFrames;
-    const std::string& timeScene = c.timeScene;
     const std::string& netArg = c.netArg;
     const std::vector<int>& frames = c.frames;
+    if (loop && loopFrames < 1) Die("--loop-frames: at least 1");
+    if (timeSets > 0 && timePer < 1) Die("--time-per: at least 1");
+    const fs::path jsonDir = fs::path(c.jsonOut).parent_path();
+    if (!jsonDir.empty() && !fs::is_directory(jsonDir)) Die("--json: no folder " + jsonDir.string());   // (now, not after the run)
 
     // ---------------------------------------------------------------- scenes
     std::vector<std::string> scenes;
+    if (!fs::is_directory(ref)) Die("--ref: no folder " + ref.string());
     for (auto& e : fs::directory_iterator(ref))
         if (e.is_directory() && fs::exists(e.path() / "frames.json")) scenes.push_back(e.path().filename().string());
     std::sort(scenes.begin(), scenes.end());
     if (!c.sceneOnly.empty()) scenes = {c.sceneOnly};
     if (scenes.empty()) Die("no scenes under " + ref.string());
+    const std::string timeScene = !c.timeScene.empty() ? c.timeScene : fs::exists(ref / "10048" / "frames.json") ? std::string("10048") : scenes[0];
 
     PassesT* P = nullptr;
     std::vector<Row> rows;
     std::map<std::string, double> worst;   // over every scene and frame
-    auto keep = [&](Row& r, const std::string& k, double x) { r.m[k] = x; worst[k] = std::max(worst[k], x); };
+    auto keep = [&](Row& r, const std::string& k, double x) {
+        r.m[k] = x;
+        double& w = worst[k];
+        if (std::isnan(x) || x > w) w = x;   // (a NaN stays; std::max would drop it)
+    };
 
     for (const std::string& sid : scenes) {
         if (!check) break;
@@ -586,6 +658,11 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
             fp.tanx = (float)tanv[(size_t)r * 2]; fp.tany = (float)tanv[(size_t)r * 2 + 1];
             fp.flags |= 6u;   // passes.slang: write the outputs that only the checks read (N_w, C, a_net, gate) and O, a, v
             Row row{sid, f, {}};
+            // every value that the passes wrote must be finite: Compare leaves the others out of its sums, so a picture of NaN would have
+            // the relative error 0 (2027-01-01; before, only F was looked at)
+            auto finite = [&](const std::vector<float>& a) {
+                keep(row, "nonfinite", row.m["nonfinite"] + (double)std::count_if(a.begin(), a.end(), [](float x) { return !std::isfinite(x); }));
+            };
 
             // ---- chained: P0 .. P6 on our own F
             v.Upload(P->b[B_INP], inp.data(), inp.size() * 4);
@@ -597,9 +674,8 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
             keep(row, "P0 zmean rel", std::fabs(stat[1] - stE[(size_t)r * stRow + 1]) / std::max(1e-12, std::fabs(stE[(size_t)r * stRow + 1])));
             auto F = P->Get(B_LB);
             auto Fref = ReadTensor(ix, "F");
-            Cmp cF = Compare(F, Fref);
-            keep(row, "P2 F", cF.rel);
-            keep(row, "nonfinite", (double)cF.nonfinite);
+            finite(F);
+            keep(row, "P2 F", Compare(F, Fref).rel);
 
             auto checkAssemble = [&](const std::string& tag) {
                 v.Begin(); P->RecordAssemble(fp); v.Submit();
@@ -608,6 +684,8 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
                 auto work = P->WorkView();
                 auto stN = P->StateNext();
                 auto dh = v.DownloadF(P->b[B_DH]);
+                finite(xin); finite(work); finite(dh);
+                finite(Planes(stN, N, 7, 17));   // (O and n of the next state are P7's)
                 keep(row, tag + " static", Compare(FromNHWC(xin, N, 24, 0, 15), ReadTensor(ix, "static")).rel);
                 keep(row, tag + " x_in", Compare(FromNHWC(xin, N, 24, 0, 24), ReadTensor(ix, "x_in")).rel);
                 keep(row, tag + " H", Compare(Planes(work, N, 0, 6), ReadTensor(ix, "H")).rel);
@@ -626,7 +704,6 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
                 Cmp cd = Compare(dh, ReadTensor(ix, "dh"));
                 keep(row, tag + " dh", cd.rel);
                 keep(row, tag + " dh maxabs", cd.maxAbs);
-                for (auto& [k, x] : row.m) if (!std::isfinite(x)) keep(row, "nonfinite", 1);
             };
             checkAssemble("chain");
 
@@ -642,6 +719,7 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
             P->TakeDbg("P7");
             auto out = v.DownloadF(P->b[B_OUT]);
             auto stN = P->StateNext();
+            finite(out); finite(stN);
             keep(row, "P7 C", Compare(Planes(out, N, 9, 6), ReadTensor(ix, "C")).rel);
             keep(row, "P7 a_net", Compare(Planes(out, N, 15, 2), ReadTensor(ix, "a_net")).rel);
             auto gOurs = Planes(out, N, 17, 2), gRef = ReadTensor(ix, "gate");
@@ -663,6 +741,22 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
             keep(row, "P7 O", Compare(Planes(out, N, 0, 6), ReadTensor(ix, "O")).rel);
             keep(row, "P7 n", Compare(Planes(stN, N, 6, 1), ReadTensor(ix, "n")).rel);
             keep(row, "P7 N", Compare(Planes(stN, N, 7, 1), ReadTensor(ix, "N")).rel);
+            {   // N.V with an off-centre projection (Params.shift): the reference has none, so against the formula computed here
+                Params off = fp;
+                const double sx = 0.125, sy = -0.0625;   // exact in fp16
+                off.shift = PackShift((float)sx, (float)sy);
+                v.Begin(); P->RecordGroup(3, off); v.Submit();   // (the last run on this frame: it overwrites the next state)
+                P->TakeDbg("P3 shift");
+                std::vector<float> want(N);
+                for (uint32_t i = 0; i < N; i++) {
+                    const double rx = ((i % W + 0.5) / W * 2 - 1) * fp.tanx + sx, ry = (1 - (i / W + 0.5) / H * 2) * fp.tany + sy;
+                    const double d = -((double)inp[(size_t)11 * N + i] * rx + (double)inp[(size_t)12 * N + i] * ry - inp[(size_t)13 * N + i]);
+                    want[i] = inp[(size_t)15 * N + i] > 0.5f ? (float)std::min(std::max(d / std::sqrt(rx * rx + ry * ry + 1), 0.0), 1.0) : 0.0f;
+                }
+                const auto nv = FromNHWC(P->Xin(), N, 24, 12, 1);
+                finite(nv);
+                keep(row, "P3 shifted N.V", Compare(nv, want).rel);
+            }
             keep(row, "oob", (double)P->oobTotal);
             rows.push_back(row);
             std::printf("%s f%02d: s %s zm %s | F %s | chain x_in %s H %s v %d px dh %s | iso x_in %s es_rgb %s dh %s | "
@@ -674,9 +768,19 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
                         Fmt(row.m["P7 n"]).c_str());
         }
     }
+    bool checkPass = true;
     if (check) {
+        if (rows.empty()) Die("--check: none of the frames asked for has intermediates (stage_fNN) under " + ref.string());
         std::printf("\nworst over %zu scene-frames (relative L1 unless 'px', 'maxabs' or 'margin'):\n", rows.size());
-        for (auto& [k, x] : worst) std::printf("  %-20s %s\n", k.c_str(), Fmt(x).c_str());
+        std::string over;
+        for (auto& [k, x] : worst) {
+            const double lim = CheckLimit(k, P->x32, P->N);
+            const bool ok = x <= lim;   // (false for NaN)
+            std::printf("  %-20s %s%s\n", k.c_str(), Fmt(x).c_str(), ok ? "" : ("  > limit " + Fmt(lim)).c_str());
+            if (!ok) over += (over.empty() ? "" : ", ") + k + " " + Fmt(x) + " (limit " + Fmt(lim) + ")";
+        }
+        checkPass = over.empty();
+        std::printf("check: %s (%zu scene-frames)%s%s\n", checkPass ? "PASS" : "FAIL", rows.size(), checkPass ? "" : ": ", over.c_str());
     }
 
     // ---------------------------------------------------------------- closed loop: the passes + the network, 64 frames
@@ -688,18 +792,27 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
     bool loopPass = true;
     // the network: --net cm (4-1 matrix units) or plain; the loop uses the plain one when --net is not given
     std::unique_ptr<NetBase> net;
-    auto makeNet = [&]() { if (!net) net.reset(makeNetFor(*P)); };
-    if (loop) {
-        if (!P) {
-            Index ix0 = ReadIndex(ref / scenes[0] / "stage_f01.txt");
+    auto makeNet = [&]() {
+        if (net) return;
+        net.reset(makeNetFor(*P));
+        std::printf("%s\n", WeightsLine(net->weightsFnv).c_str());
+    };
+    auto makeP = [&]() {   // the passes; the size of every scene is looked at before the first one runs (2027-01-01; before, only the first's)
+        for (const std::string& sid : scenes) {
+            Index ix0 = ReadIndex(ref / sid / "stage_f01.txt");
             const auto& s0 = ix0.e.at("F").first;
-            P = makePasses((uint32_t)s0[2], (uint32_t)s0[1]);
+            RequireNetSize(s0[2], s0[1], "scene " + sid + ": ");
+            if (!P) P = makePasses((uint32_t)s0[2], (uint32_t)s0[1]);
         }
+    };
+    if (loop) {
+        makeP();
         makeNet();
         const uint32_t N = P->W * P->H;
         const double thr = P->x32 ? 1e-4 : 5e-3;
         std::printf("\nclosed loop: passes %s + network %s, %d frames; criteria: O rel L1 <= %g on every frame, frame 64 / frame 16 <= 1.5 "
-                    "(waived when frame 64 <= %g, a tenth of the limit; plan rev. 2026-12-07), no non-finite value, brightness within 0.5%%\n",
+                    "(waived when frame 64 <= %g, a tenth of the limit), no non-finite value, brightness within 0.5%%, the history test v as the "
+                    "reference's on all but 0.01%% of the pixels\n",
                     variant.c_str(), net->Desc().c_str(), loopFrames, thr, thr / 10);
         std::ostringstream js;
         js << "\"loop\": {\"network\": \"" << net->Desc() << "\", \"frames\": " << loopFrames << ", \"threshold\": " << thr
@@ -755,7 +868,7 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
                 if (stage && nnAlias) { v.Submit(); xinStage = P->Xin(); v.Begin(); }   // the network's tensors overwrite xin
                 net->Record(P->par);
                 P->RecordGroup(5, fp);
-                P->RecordGroup(6, fp);   // the display stabilizer (nothing without flags bit 8)
+                P->RecordGroup(6, fp);   // the display stabilizer (nothing without flags 8)
                 v.Submit();
                 wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
                 P->TakeDbg("loop");
@@ -779,7 +892,9 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
                     const double d = std::fabs((double)a - rf[6 * (size_t)N + i]);
                     maxA = std::max(maxA, d); aPx01 += d > 0.1; aFlip += d > 1e-2;
                 }
-                vMis += CountDiff(Planes(out, N, 8, 1), Planes(rf, N, 8, 1), 0.5);
+                const auto vOut = Planes(out, N, 8, 1);
+                vMis += CountDiff(vOut, Planes(rf, N, 8, 1), 0.5);
+                for (float x : vOut) nonfin += !std::isfinite(x);
                 if (stage) {
                     Index ix = ReadIndex(stp);
                     double dx = Compare(FromNHWC(nnAlias ? xinStage : P->Xin(), N, 24, 0, 24), ReadTensor(ix, "x_in")).rel;
@@ -809,7 +924,7 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
                 std::ofstream sj(c.dumpO / sid / "s.json");
                 sj << "{\"scene\": \"" << sid << "\", \"frames\": " << dumpS.size() << ", \"W\": " << P->W << ", \"H\": " << P->H
                    << ", \"layout\": \"O.bin: frames x 6 x H x W f32, exposure-normalised; s per frame\", \"s\": [";
-                for (size_t i = 0; i < dumpS.size(); i++) { char b_[32]; std::snprintf(b_, sizeof b_, "%.9g", dumpS[i]); sj << (i ? ", " : "") << b_; }
+                for (size_t i = 0; i < dumpS.size(); i++) { char b_[32]; std::snprintf(b_, sizeof b_, "%.9g", dumpS[i]); sj << (i ? ", " : "") << (std::isfinite(dumpS[i]) ? b_ : "null"); }
                 sj << "]}\n";
             }
             double wst = *std::max_element(rel.begin(), rel.end());
@@ -818,29 +933,116 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
             double br = 0;
             for (size_t i = 0; i < brD.size(); i++) br = std::max(br, std::max(std::fabs(brD[i] - 1), std::fabs(brG[i] - 1)));
             bool okRel = wst <= thr, okGrowth = loopFrames < 64 || growth <= 1.5 || rel[iL] <= thr / 10, okNf = nonfin == 0, okBr = br <= 0.005;
-            bool ok = okRel && okGrowth && okNf && okBr;
+            bool okV = (double)vMis <= 1e-4 * N * loopFrames;   // (2027-01-01; single pixels flip: the RTX 5070 has 1 in one of 8 scenes)
+            bool ok = okRel && okGrowth && okNf && okBr && okV;
             loopPass &= ok;
             std::printf("%s: worst O rel L1 %.2e (frame 16 %.2e, frame %d %.2e, growth %.2f%s), brightness max |ratio - 1| %.5f%%, "
-                        "max |a diff| %.3g, |a diff| > 0.1: %lld px, > 1e-2: %lld px, v mismatches %lld, non-finite %lld, %.2f s/frame -> %s%s%s%s%s\n",
+                        "max |a diff| %.3g, |a diff| > 0.1: %lld px, > 1e-2: %lld px, v mismatches %lld, non-finite %lld, %.2f s/frame -> %s%s%s%s%s%s\n",
                         sid.c_str(), wst, rel[i16], loopFrames, rel[iL], growth, (growth > 1.5 && rel[iL] <= thr / 10) ? ", waived: tiny" : "", 100 * br, maxA, aPx01, aFlip, vMis, nonfin, wall / loopFrames,
-                        ok ? "PASS" : "FAIL", okRel ? "" : " (rel L1)", okGrowth ? "" : " (growth)", okNf ? "" : " (non-finite)", okBr ? "" : " (brightness)");
+                        ok ? "PASS" : "FAIL", okRel ? "" : " (rel L1)", okGrowth ? "" : " (growth)", okNf ? "" : " (non-finite)", okBr ? "" : " (brightness)",
+                        okV ? "" : " (history test)");
             std::printf("   O rel L1 by frame:");
             for (int t : {1, 2, 4, 8, 16, 17, 24, 32, 40, 48, 56, 64}) if (t <= loopFrames) std::printf(" %d:%.2e", t, rel[t - 1]);
             std::printf("\n");
             js << (si++ ? ", " : "") << "{\"scene\": \"" << sid << "\", \"n_real\": " << nReal << ", \"worst_rel_l1_O\": " << wst
-               << ", \"growth_64_16\": " << growth << ", \"brightness_max_dev\": " << br << ", \"max_abs_a\": " << maxA << ", \"a_px_over_0.1\": " << aPx01
+               << ", \"growth_64_16\": " << growth << ", \"brightness_max_dev\": " << Num{br} << ", \"max_abs_a\": " << maxA << ", \"a_px_over_0.1\": " << aPx01
                << ", \"a_px_over_1e-2\": " << aFlip << ", \"v_mismatch\": " << vMis << ", \"nonfinite\": " << nonfin << ", \"pass\": " << (ok ? "true" : "false")
                << ", \"cpu_s_per_frame\": " << wall / loopFrames << ", \"stage\": {" << stj.str() << "}, \"rel_l1_O\": [";
             for (size_t i = 0; i < rel.size(); i++) js << (i ? ", " : "") << rel[i];
             js << "], \"bright_diffuse\": [";
-            for (size_t i = 0; i < brD.size(); i++) js << (i ? ", " : "") << brD[i];
+            for (size_t i = 0; i < brD.size(); i++) js << (i ? ", " : "") << Num{brD[i]};
             js << "], \"bright_glossy\": [";
-            for (size_t i = 0; i < brG.size(); i++) js << (i ? ", " : "") << brG[i];
+            for (size_t i = 0; i < brG.size(); i++) js << (i ? ", " : "") << Num{brG[i]};
             js << "]}";
         }
         js << "], \"pass\": " << (loopPass ? "true" : "false") << "}";
         loopJson = js.str();
         std::printf("closed loop: %s (%zu scenes)\n", loopPass ? "PASS" : "FAIL", scenes.size());
+    }
+
+    // ---------------------------------------------------------------- the history drop (--reset-test K, 2027-01-01)
+    // A frame with flags 32 (passes.slang) must be the first frame after a start. From the zero state the scene's frames 1 and 2
+    // give A and B; then, after the frames 3 .. K, frame 1's inputs with flags 32 must give A again and frame 2 B, bit for
+    // bit: O, a and v, the exposure, and all that a next frame reads (the state; with --stab the stabilizer's S and N, which are
+    // also what the engine shows; the 16 stays set, as in an engine that only adds the 32). Control: after K frames once more,
+    // frame 1's inputs without flags 32 must not give A (else the test would prove nothing).
+    std::string resetJson;
+    bool resetPass = true;
+    if (c.resetTest > 0) {
+        makeP();
+        makeNet();
+        const uint32_t N = P->W * P->H;
+        const int K = std::max(c.resetTest, 2);
+        using Snap = std::vector<std::pair<std::string, std::vector<uint8_t>>>;
+        std::printf("\nreset test: passes %s + network %s%s, flags 32 after %d frames\n", variant.c_str(), net->Desc().c_str(), c.stab ? " + stabilizer" : "", K);
+        std::ostringstream js;
+        js << "\"reset_test\": {\"frames\": " << K << ", \"scenes\": [";
+        int si = 0;
+        for (const std::string& sid : scenes) {
+            fs::path sd = ref / sid;
+            std::string fj = ReadText(sd / "frames.json");
+            const int nReal = (int)JsonNumbers(fj, "n_real")[0];
+            auto tanv = JsonNumbers(fj, "tan_half_fov");
+            auto frame = [&](int t, uint32_t flags) {   // the scene's frame t with these flags; what it wrote
+                const int r = std::min(t - 1, nReal - 1);
+                auto inp = ReadAt(sd / "inputs.bin", (size_t)r * 18 * N * 4, (size_t)18 * N);
+                if (t - 1 >= nReal) std::fill(inp.begin() + (size_t)16 * N, inp.end(), 0.0f);
+                v.Upload(P->b[B_INP], inp.data(), inp.size() * 4);
+                Params fp = P->base;
+                fp.tanx = (float)tanv[(size_t)r * 2]; fp.tany = (float)tanv[(size_t)r * 2 + 1];
+                fp.flags |= 4u | flags | (c.stab ? 8u : 0u);
+                v.Begin();
+                for (int g = 0; g < 5; g++) P->RecordGroup(g, fp);
+                net->Record(P->par);
+                P->RecordGroup(5, fp);
+                P->RecordGroup(6, fp);
+                v.Submit();
+                P->TakeDbg("reset test");
+                net->TakeDbg("reset test");
+                Snap w;
+                auto out = v.Download(P->b[B_OUT]);
+                out.resize((size_t)9 * N * 4);   // O 6, a 2, v; the other planes belong to the checks
+                w.push_back({"O a v", out});
+                auto st = v.Download(P->b[B_STAT]);
+                st.resize(16);
+                w.push_back({"exposure", st});
+                w.push_back({"state light", v.Download(P->Buf(B_STN))});
+                w.push_back({"state n N z Nfs", v.Download(P->Buf(B_STNS))});
+                w.push_back({"state normal geometry", v.Download(P->Buf(B_STNH))});
+                if (c.stab) w.push_back({"stabilizer S N", v.Download(P->Buf(B_SBN))});
+                P->Flip();
+                return w;
+            };
+            auto differ = [&](const Snap& a, const Snap& b) {   // the bytes that differ, by part; "" when none does
+                std::string d;
+                for (size_t k = 0; k < a.size(); k++) {
+                    long long n = 0;
+                    for (size_t i = 0; i < a[k].second.size(); i++) n += a[k].second[i] != b[k].second[i];
+                    if (n) d += (d.empty() ? "" : ", ") + a[k].first + " " + std::to_string(n) + " bytes";
+                }
+                return d;
+            };
+            const uint32_t on = c.stab ? 16u : 0u;
+            P->par = 0;
+            P->PutState(std::vector<float>((size_t)24 * N, 0.0f), 1.0f);
+            const Snap A = frame(1, 0), B = frame(2, on);
+            for (int t = 3; t <= K; t++) frame(t, on);
+            const std::string d1 = differ(A, frame(1, on | 32u)), d2 = differ(B, frame(2, on));
+            for (int t = 3; t <= K; t++) frame(t, on);
+            const std::string ctl = differ(A, frame(1, on));
+            const bool ok = d1.empty() && d2.empty() && !ctl.empty();
+            resetPass &= ok;
+            std::printf("  %s: frame 1 with flags 32 %s; the frame after it %s; without flags 32 %s -> %s\n", sid.c_str(),
+                        d1.empty() ? "= a fresh start, bit for bit" : ("DIFFERS from a fresh start (" + d1 + ")").c_str(),
+                        d2.empty() ? "too" : ("DIFFERS (" + d2 + ")").c_str(),
+                        ctl.empty() ? "the same: the history did not matter here, so this proves nothing" : ("it differs (" + ctl + "), as it must").c_str(),
+                        ok ? "PASS" : "FAIL");
+            js << (si++ ? ", " : "") << "{\"scene\": \"" << sid << "\", \"pass\": " << (ok ? "true" : "false") << ", \"frame1\": \"" << d1
+               << "\", \"frame2\": \"" << d2 << "\", \"without_the_flag\": \"" << ctl << "\"}";
+        }
+        js << "], \"pass\": " << (resetPass ? "true" : "false") << "}";
+        resetJson = js.str();
+        std::printf("reset test: %s (%zu scenes)\n", resetPass ? "PASS" : "FAIL", scenes.size());
     }
 
     // ---------------------------------------------------------------- timing (one frame of one scene, repeated)
@@ -908,7 +1110,9 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
 
     if (!c.jsonOut.empty()) {
         std::ofstream o(c.jsonOut);
-        o << "{\"device\": \"" << c.devName << "\", \"variant\": \"" << variant << "\", \"oob_reports\": " << (P ? P->oobTotal : 0)
+        o << "{\"release\": \"" RAVEN_RR_RELEASE "\", \"model\": \"" << (net ? ModelOf(net->weightsFnv) : "no weights loaded")
+          << "\", \"weights_fnv1a\": \"" << (net ? HashHex(net->weightsFnv) : std::string()) << "\", \"device\": \"" << c.devName << "\", \"variant\": \""
+          << variant << "\", \"oob_reports\": " << (P ? P->oobTotal : 0)
           << ", \"network_oob_reports\": " << (net ? net->oobTotal : 0)
           << ", \"validation\": " << (c.validation ? "true" : "false") << ", \"validation_errors\": " << valErrors
           << ", \"validation_warnings\": " << valWarnings;
@@ -929,18 +1133,22 @@ int Drive(Dev& v, DriveCfg& c, const std::function<PassesCore<Dev, BufT>*(uint32
             o << "], \"total_median_ms\": " << Pct(tm.total, 0.5) << ", \"total_p90_ms\": " << Pct(tm.total, 0.9) << "}";
         }
         if (!loopJson.empty()) o << ", " << loopJson;
+        if (!resetJson.empty()) o << ", " << resetJson;
+        if (check) o << ", \"check_pass\": " << (checkPass ? "true" : "false");
         o << ", \"worst\": {";
         bool first = true;
-        for (auto& [k, x] : worst) { o << (first ? "" : ", ") << "\"" << k << "\": " << x; first = false; }
+        for (auto& [k, x] : worst) { o << (first ? "" : ", ") << "\"" << k << "\": " << Num{x}; first = false; }
         o << "}, \"rows\": [";
         for (size_t i = 0; i < rows.size(); i++) {
             o << (i ? ", " : "") << "{\"scene\": \"" << rows[i].scene << "\", \"frame\": " << rows[i].frame;
-            for (auto& [k, x] : rows[i].m) o << ", \"" << k << "\": " << x;
+            for (auto& [k, x] : rows[i].m) o << ", \"" << k << "\": " << Num{x};
             o << "}";
         }
         o << "]}\n";
+        if (!o.flush()) Die("cannot write " + c.jsonOut);
     }
+    const bool reports = (P && P->oobTotal) || (net && net->oobTotal) || valErrors;
     net.reset();
     delete P;
-    return 0;
+    return !loopPass && !c.partNet ? RC_LOOP : !checkPass ? RC_CHECK : !resetPass ? RC_RESET : reports ? RC_REPORTS : RC_OK;
 }

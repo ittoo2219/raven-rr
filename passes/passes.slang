@@ -20,9 +20,10 @@
 // physical units; stat holds that s for the next frame), otherwise it is the absolute value as in the reference.
 //
 // One descriptor set for every pass (storage buffers, planar fp32 [channel][y][x] unless noted):
-//   0 inp     the engine's inputs of the frame, 18 planes: 1 spp diffuse 3 + glossy 3 (linear, absolute), albedo 3,
-//             roughness, metallic, normal 3 (view space), z (camera axis), coverage, motion 2 (pixels; the previous
-//             frame's pixel of (x, y) is (x + dx, y + dy))
+//   0 inp     the engine's inputs of the frame, 18 planes: 1 spp diffuse 3 + glossy 3 (linear, absolute), albedo 3 (linear;
+//             only its luminance is used), roughness, metallic (kept in the layout, read by no pass), normal 3 (view space),
+//             z (camera axis), coverage, motion 2 (pixels; the previous frame's pixel of (x, y) is (x + dx, y + dy); 0 means
+//             "the same place", not "no history": to drop a pixel's history point it outside the frame, for all see flags 32)
 //   1 stat    [0] s (exposure scale), [1] depth mean, [2] exposure before k, [3] geometry pixels; [4 + 4 g ..] P0 partials;
 //             [statPrev()] the s of the frame that wrote the state (written by p7_blend, read by p3_assemble; ST16 only)
 //   2 guide   2 planes: the depth gradient x, y (written by the 1st A-trous pass; P1 is inside p2_atrous)
@@ -102,15 +103,22 @@ typedef float TN;
 #endif
 
 struct Params {
-    uint W, H, step, flags;              // flags bit 1: write the outputs that only the checks read (N_w, C, a_net, gate);
-                                         // bit 2: write O, a, v to outp (the comparisons; the engine's output is O_abs of the state);
-                                         // bit 8: the display stabilizer runs (p7_blend leaves a in work for p8_stab);
-                                         // bit 16: the stabilizer's history is valid (clear on the first frame after a reset)
+    uint W, H, step, flags;              // step: not read any more (the step is compiled in, P2_STEP). flags: a sum of these values,
+                                         //  2: write the outputs that only the checks read (N_w, C, a_net, gate);
+                                         //  4: write O, a, v to outp (the comparisons; the engine's output is O_abs of the state);
+                                         //  8: the display stabilizer runs (p7_blend leaves a in work for p8_stab);
+                                         // 16: the stabilizer's history is valid (not set on the first frame after a reset);
+                                         // 32: drop the history this frame (a camera cut; 2027-01-01): v = 0 on every pixel in
+                                         //     p3_assemble, and p8_stab as without 16. The frame is then, bit for bit, the first
+                                         //     one after a start from the zero state (pass_run --reset-test), with no GPU wait
     float tanx, tany, k, c;              // tan of the half field of view x / y, exposure jitter (1), rule c
     float floor_, lo0, lo1, escTau;      // rule floor, FSp thresholds (diffuse, glossy), esc threshold
-    float alphaMin, depthCap, zMiss, pad;
+    float alphaMin, depthCap, zMiss;
+    uint shift;                          // off-centre projection (2027-01-01; lens shift, one eye of a stereo pair): fp16 x | fp16 y << 16,
+                                         // added to the view ray's slopes of N.V, x to the right, y up; 0: centred (p3_assemble)
 };
-[[vk::push_constant]] ConstantBuffer<Params> P : register(b0);   // D3D12 (4-4): root constants b0, the buffers u0-u17 (one descriptor table)
+// D3D12 (4-4): root constants b0, the buffers u0-u19 (a descriptor table in the runner, root UAVs in the Unity plugin)
+[[vk::push_constant]] ConstantBuffer<Params> P : register(b0);
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<float> inp : register(u0);
 [[vk::binding(1, 0)]] RWStructuredBuffer<float> stat : register(u1);
@@ -218,6 +226,16 @@ float log1p_(float x) {
 }
 
 float lum3(float r, float g, float b) { return LUM_R * r + LUM_G * g + LUM_B * b; }
+
+// the fp16 in the low half of a uint (P.shift) as fp32. In SPIR-V not with f16tof32: Slang makes a 16-bit integer and a half of it,
+// and the all-fp32 variant must do without these (it is for GPUs that have no 16-bit types; build_spv.py checks what every
+// module declares). In DXIL f16tof32 is an operation of every shader model, and unpackHalf2x16ToFloat would ask for 6.6
+float lowHalf(uint x) {
+    __target_switch {
+    case spirv: return unpackHalf2x16ToFloat(x).x;
+    default: return f16tof32(x);
+    }
+}
 
 // the slot of stat with the s of the frame that wrote the state (after the P0 partials)
 uint statPrev() { return 4 + 4 * ((P.W * P.H + 255) / 256); }
@@ -601,8 +619,9 @@ void p3_assemble(uint3 id : SV_DispatchThreadID) {
     float Hn[6];
     [unroll] for (uint c = 0; c < 6; c++) Hn[c] = fromPrev(warpPrevT(wp, SH_O + c), s, rs);
     float hN1 = warpPrevS(wp, SS_N1), hNN = warpPrevS(wp, SS_NN), hNfs = warpPrevS(wp, SS_NFS);
-    // guards: a non-finite history (O, n, N, Nfs) is no history (v = 0); every value read as 0 when non-finite
-    bool hbad = !(fin1(hN1) && fin1(hNN) && fin1(hNfs));
+    // guards: a non-finite history (O, n, N, Nfs) is no history (v = 0), nor is any with flags 32 (the engine drops it);
+    // every value read as 0 when non-finite
+    bool hbad = (P.flags & 32) != 0 || !(fin1(hN1) && fin1(hNN) && fin1(hNfs));
     [unroll] for (uint c = 0; c < 6; c++) hbad = hbad || !fin1(Hn[c]);
     if (hbad) v = 0.0;
     [unroll] for (uint c = 0; c < 6; c++) Hn[c] = fin(Hn[c]) * v;
@@ -618,7 +637,7 @@ void p3_assemble(uint3 id : SV_DispatchThreadID) {
     STx(o + 10, dep);
     STx(o + 11, lum3(LD(inp, 1, (IN_ALB + 0) * N + i), LD(inp, 1, (IN_ALB + 1) * N + i), LD(inp, 1, (IN_ALB + 2) * N + i)));
     float ra = (float(id.x) + 0.5) / float(P.W) * 2.0 - 1.0, rb = 1.0 - (float(id.y) + 0.5) / float(P.H) * 2.0;
-    float3 r = float3(ra * P.tanx, rb * P.tany, -1.0);
+    float3 r = float3(ra * P.tanx + lowHalf(P.shift), rb * P.tany + lowHalf(P.shift >> 16), -1.0);
     float nov = clamp(-(nrm.x * r.x + nrm.y * r.y + nrm.z * r.z) / sqrt(r.x * r.x + r.y * r.y + r.z * r.z), 0.0, 1.0) * (geo ? 1.0 : 0.0);
     STx(o + 12, nov);
     float lr[6];
@@ -645,7 +664,7 @@ void p3_assemble(uint3 id : SV_DispatchThreadID) {
         STT(stNext, 7, (SH_ES + c) * N + i, finT(toState(es, s)));
     }
     // (4-3 speed: log1p H x v, log1p es_rgb x geometry and the geometry are no longer written here; p6_box computes them
-    // from H, es_rgb and the coverage. N_w is written for the checks only, P.flags bit 1)
+    // from H, es_rgb and the coverage. N_w is written for the checks only, flags 2)
     [unroll] for (uint c = 0; c < 6; c++) {
         float e = v * ((1.0 - as_) * fin(fromPrev(warpPrevT(wp, SH_ESRGB + c), s, rs)) + as_ * F[c]) + (1.0 - v) * F[c];
         STT(stNext, 7, (SH_ESRGB + c) * N + i, finT(toState(e, s)));
@@ -794,8 +813,8 @@ void p7_blend(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV
 //   Hc = clamp(H, mu(O) - gamma sigma(O), mu(O) + gamma sigma(O)), mu / sigma over O's 5 x 5 window inside the image
 //   w_c = max(1 / N, w_min, smooth((a_c - a_lo) / (a_hi - a_lo)), smooth((|mv| - mv_lo) / (mv_hi - mv_lo))),
 //   smooth(x) = 3 x^2 - 2 x^3 of x clamped to [0, 1]; where v <= 0.5 (no valid history in Open RR): w = 1, N = 1
-//   S = Hc + w (O - Hc); without flags bit 16 (the first frame, or after a reset): S = O, N = 1
-// a (the blend rate of P7, diffuse / glossy) comes from p7_blend (flags bit 8, in work), v from hv. The engine shows S
+//   S = Hc + w (O - Hc); without flags 16 (the first frame, or after a reset) or with flags 32: S = O, N = 1
+// a (the blend rate of P7, diffuse / glossy) comes from p7_blend (flags 8, in work), v from hv. The engine shows S
 // (stabNext planes 0-5) instead of O_abs.
 #ifndef STAB_GAMMA
 #define STAB_GAMMA 1.0
@@ -852,7 +871,7 @@ void p8_stab(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_
     uint i = id.y * P.W + id.x;
     int kc = (int(tid.y) + 2) * P6_FW + int(tid.x) + 2;
     float O[6] = { p8A[kc].x, p8A[kc].y, p8A[kc].z, p8B[kc].x, p8B[kc].y, p8B[kc].z };
-    if ((P.flags & 16) == 0) {   // no history: S = O, N = 1
+    if ((P.flags & (16 | 32)) != 16) {   // no history: S = O, N = 1
         [unroll] for (uint c = 0; c < 6; c++) ST(stabNext, 20, (SB_S + c) * N + i, O[c]);
         ST(stabNext, 20, SB_N * N + i, 1.0);
         return;

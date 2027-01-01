@@ -1,10 +1,23 @@
-"""Open RR Phase 4-2 (2026-12-06): compile passes.slang to SPIR-V, one module per entry point and variant, and check each
-with spirv-val. Windows side (slangc.exe and spirv-val.exe of the local tools folder and the Vulkan SDK); no GPU is touched.
+"""Open RR Phase 4-2 (2026-12-06): compile the shaders to SPIR-V, one module per entry point and variant, and check each
+with spirv-val; or to DXIL (--dxil). No GPU is touched. Windows; for the SPIR-V also Linux (2027-01-01: the script was run
+there with the Windows tools behind wrapper scripts, and gave the same files; with a Linux build of Slang it is not verified).
 
-    py -3.10 -I build_spv.py              # every entry point x variant -> _build/spv/<entry>_<variant>.spv
-    py -3.10 -I build_spv.py --passes     # the passes only
-    py -3.10 -I build_spv.py --nn         # the network only
+    py -3.10 -I build_spv.py              # everything for Vulkan: the passes, the plain network, the matrix-unit network
+    py -3.10 -I build_spv.py --passes     # only the passes                -> _build/spv/<entry>_<variant>.spv
+    py -3.10 -I build_spv.py --nn         # only the plain network         -> _build/spv/nn_*
+    py -3.10 -I build_spv.py --cm         # only the matrix-unit network   -> _build/spv/cm/cm3_*.spv
     py -3.10 -I build_spv.py --dxil       # Phase 4-4 (D3D12): the same sources to DXIL instead -> _build/dxil (add --passes / --nn)
+
+Needs slangc ($SLANGC, tools/slang-2026.23.1 or PATH; Slang 2026.23.1) and, to validate the SPIR-V, spirv-val (the Vulkan SDK
+or PATH; without it the modules are built and counted as not validated). --dxil also DXC ($DXC_DIR), on Windows.
+
+--cm (2027-01-01): the kernels of the fast network (VK_KHR_cooperative_matrix, ../nn/nn_conv_cm.slang) ahead of time, where
+pass_run looks for them first; before, it compiled them at its first start. 62 files: 20 layers (the 1x1 head is fused into
+the last) in the tuned and the untuned tiles, for devices with the shapes 16x16x16 + 16x8x16 + 16x8x8 (NVIDIA RTX) and for
+those with 16x16x16 only (AMD RX 9060 XT), as production and as DEBUGOOB modules, equal ones once. The name holds the layer
+and the tile:
+cm3_c<CIN>_l<C1>_o<COUT>_s<STRIDE>_k<KS>_a<ACT>_f<OUTF32>_tw<TW>_th<TH>_wm<WM>_g<COUTG>_kc<KC>_nn<NN>_h<FUSEHEAD>_db<DBUF>
+[_p<CINP>][_cg<CG>][_hn<HN>][_dbg]_cl.spv (../nn/cm_k16_build.py key_defs, pass_run.cpp CmNet).
 
 Variants: prod (x_in, the A-trous light and the state's normal and geometry fp16), x32 (everything fp32, for the checks), dbg (DEBUGOOB + x32), dbg16
 (DEBUGOOB + prod), p32 (x_in fp16, the light fp32), sall (prod + the state, H, v fp16; rejected 2026-12-07).
@@ -25,21 +38,21 @@ x_in (and with --nn-alias the network's tensors) live in the passes' arena, a si
 """
 import os
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WB = HERE.parent.parent
-# slangc: $SLANGC, else the copy next to this tree (tools/slang-2026.23.1), else slangc on PATH (the shaders were built
-# with Slang 2026.23.1)
-_SLANG_LOCAL = WB / "tools" / "slang-2026.23.1" / "bin" / "slangc.exe"
-SLANGC = Path(os.environ.get("SLANGC") or (_SLANG_LOCAL if _SLANG_LOCAL.exists() else "slangc"))
-VKSDK = Path(os.environ["VULKAN_SDK"])
-SPIRV_VAL = VKSDK / "Bin" / "spirv-val.exe"
-SPIRV_OPT = VKSDK / "Bin" / "spirv-opt.exe"
 SRC = HERE / "passes.slang"
 NN_DIR = HERE.parent / "nn"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(NN_DIR))   # (python -I leaves the script's folders out)
+import cm_k16_build as cm  # noqa: E402   the tools, and the matrix-unit modules' names and defines
+
+SLANGC = SPIRV_VAL = SPIRV_OPT = None   # found in main (cm.find_tools)
+unchecked = 0                           # SPIR-V modules built without spirv-val
 NN_SRC = NN_DIR / "nn_conv.slang"
 # Vulkan only, layers with PX 1: the kernel without shared memory, + spirv-opt -O. The usual kernel with PX 1 lost the RTX
 # 5070 at down.2.0 on Vulkan (fine on D3D12 and lavapipe; cause unknown, release preparation, 2026-12-16). Since the Vulkan
@@ -59,6 +72,24 @@ P2_STEPS = 5   # p2_atrous is built once per pass (P2_STEP i) as p2_atrous_s<i>_
 # averages stall in fp16, the closed loop's error grows 12x in 64 frames); x32 / dbg: everything fp32
 VARIANTS = {"prod": ["-DLT16=1", "-DNH16=1"], "x32": ["-DXIN_F32=1"], "dbg": ["-DDEBUGOOB=1", "-DXIN_F32=1"],
             "dbg16": ["-DDEBUGOOB=1", "-DLT16=1", "-DNH16=1"], "p32": [], "sall": ["-DST16=1"]}
+# The SPIR-V capabilities that a module may declare, by its name: what pass_run.cpp enables for it (createDevice). One more is invalid
+# there, and the all-fp32 modules are for the GPUs without 16-bit types (2027-01-01: a single f16tof32 in passes.slang shut
+# these out; neither spirv-val nor a driver that has the types says so)
+CAPS = {r"_(x32|dbg|f32|f32dbg)$": {1}, r"_(prod|dbg16|p32|sall)$": {1, 9, 4433, 4434}, r"_(f16|f16dbg)$": {1, 9, 22},
+        r"^cm3_": {1, 9, 22, 5345, 5346, 6022}}
+CAP_NAMES = {1: "Shader", 9: "Float16", 22: "Int16", 4433: "StorageBuffer16BitAccess", 4434: "UniformAndStorageBuffer16BitAccess"}
+
+
+def extra_caps(spv):
+    """The capabilities that a module declares beyond those of CAPS, as text ("": none)."""
+    ok = next(c for name, c in CAPS.items() if re.search(name, spv.stem))
+    w = struct.unpack(f"<{spv.stat().st_size // 4}I", spv.read_bytes())
+    i, more = 5, []
+    while i < len(w) and w[i] & 0xffff == 17:   # OpCapability: the first instructions after the header of 5 words
+        if w[i + 1] not in ok:
+            more.append(CAP_NAMES.get(w[i + 1], str(w[i + 1])))
+        i += w[i] >> 16
+    return ", ".join(more)
 
 
 def compile_dxil(src, entry, out, defs):
@@ -78,6 +109,7 @@ def compile_dxil(src, entry, out, defs):
 
 
 def compile_one(src, entry, out, defs, keep_name, opt=False):
+    global unchecked
     if OUT_DXIL in out.parents:
         return compile_dxil(src, entry, out, defs)
     cmd = [str(SLANGC), str(src), "-target", "spirv", "-profile", "spirv_1_6", "-entry", entry, "-stage", "compute",
@@ -88,12 +120,23 @@ def compile_one(src, entry, out, defs, keep_name, opt=False):
         return False
     msg = (r.stdout + r.stderr).strip()
     if opt:
+        if not SPIRV_OPT:
+            print(f"spirv-opt not found (Vulkan SDK or PATH), needed for {out.name}")
+            return False
         tmp = out.with_suffix(".opt.spv")
         ro = subprocess.run([str(SPIRV_OPT), "-O", str(out), "-o", str(tmp)], capture_output=True, text=True)
         if ro.returncode != 0 or not tmp.exists():
             print(f"spirv-opt FAILED {out.name}:\n{ro.stdout}{ro.stderr}")
             return False
         tmp.replace(out)
+    more = extra_caps(out)
+    if more:
+        print(f"{out.stem:28s} FAILED: it declares {more}, which pass_run does not enable for it (CAPS)")
+        return False
+    if not SPIRV_VAL:
+        unchecked += 1
+        print(f"{out.stem:28s} {out.stat().st_size:7d} bytes  not validated" + (f"\n  slangc: {msg[:600]}" if msg else ""))
+        return True
     v = subprocess.run([str(SPIRV_VAL), "--target-env", "vulkan1.3", str(out)], capture_output=True, text=True)
     ok = v.returncode == 0
     print(f"{out.stem:28s} {out.stat().st_size:7d} bytes  spirv-val {'ok' if ok else 'FAILED'}"
@@ -131,13 +174,20 @@ def nn_layers(vulkan):
 
 
 def main():
+    global SLANGC, SPIRV_VAL, SPIRV_OPT
+    parts = [a for a in sys.argv[1:] if a in ("--passes", "--nn", "--cm")]
     dxil = "--dxil" in sys.argv
+    if len(parts) + dxil != len(sys.argv) - 1 or (dxil and "--cm" in parts):
+        print(__doc__)
+        return 2
+    SLANGC, SPIRV_VAL, SPIRV_OPT = cm.find_tools(not dxil)
     out_dir, ext = (OUT_DXIL, "dxil") if dxil else (OUT, "spv")
     variants = {k: VARIANTS[k] for k in DXIL_VARIANTS} if dxil else VARIANTS
     nn_extra = " -DIN_UAV=1" if dxil else ""
     out_dir.mkdir(parents=True, exist_ok=True)
-    do_passes = "--nn" not in sys.argv
-    do_nn = "--passes" not in sys.argv
+    do_passes = not parts or "--passes" in parts
+    do_nn = not parts or "--nn" in parts
+    do_cm = not dxil and (not parts or "--cm" in parts)   # (D3D12 has no matrix-unit network)
     bad = 0
     if do_passes:
         for e in ENTRIES:
@@ -162,7 +212,11 @@ def main():
                                         (d + extra).split(), False, opt=nosmem) else 1
                 lines.append(f"{i} {name} {d}{extra}")
             (out_dir / f"nn_manifest_{vn}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    print("all ok" if not bad else f"{bad} problems")
+    if do_cm:
+        (out_dir / "cm").mkdir(exist_ok=True)
+        for k, d in sorted(cm.jobs([True, False]).items()):
+            bad += 0 if compile_one(cm.SRC, "main", out_dir / "cm" / f"{k}.spv", d, False) else 1
+    print(("all ok" if not bad else f"{bad} problems") + (f", {unchecked} modules not validated (no spirv-val)" if unchecked else ""))
     return 1 if bad else 0
 
 

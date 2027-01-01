@@ -1,94 +1,81 @@
-// NRTraceExt (2026-12-16, Claude): a copy of NRTrace.raytrace (frozen: the Unity 4096spp bench was made with it) with
-//   - HDRP rectangle lights (light type 3; docs/P05_TRACER_PLAN.md A): one point per light sample on the rectangle, picked
-//     uniformly in solid angle when the light looks large (as HDRP's path tracer) and by area otherwise, HDRP's raster window
-//     (PillowWindowing). The Open RR pass uses this tracer only when its light list holds a rectangle light.
-//   - the tracer's NaN guards of docs/OPENRR_FAULT_SPOT179.md 4-5 (no change on normal input).
-// Everything else is NRTrace.raytrace as it is.
-// Phase 7: own 1 spp path tracer for the NN input, started from the HDRP G-buffer (AOV buffers).
-// Per output pixel (one G-buffer pixel per output pixel, no jitter) and per sample:
-//   one diffuse-lobe path and one glossy-lobe path from the G-buffer surface, each demodulated by its colour
-//   (diffuse: albedo -> the cosine-weighted incoming light; glossy: E_spec = split-sum directional albedo).
-//   Light reaching the G-buffer surface is split by where it comes from:
-//     *Le  = emitted by the first surface hit (emissive materials) or the sky (miss) = "direct" in Cycles' passes,
-//            but not in the engine's raster direct light (analytic lights only)
-//     *Ind = everything after at least one more bounce = Cycles' Indirect passes
-//   Light from the analytic lights straight onto the G-buffer surface (= the raster's direct light) is never included;
-//   it is written separately (_OutDirect, _OutDirectSpec) to check light units against HDRP's own direct-light AOVs.
-// Units: physical radiance x _Exposure (= HDRP's fixed-exposure multiplier) -> the scale of HDRP's pre-exposed buffers.
-// Matches HDRP's path tracer where it matters: max depth (segments), back-face culling of single-sided meshes,
-// shadow rays through transparent surfaces, firefly clamp (luminance x exposure <= _ClampLum on indirect terms).
+// NRTraceLive (2027-01-01, RAVEN RR 0.1.1): the 1 spp path tracer of the HDRP pass (OpenRRIndirectPass), the network's input.
+// Started from NRTraceExt.raytrace. NRTrace.raytrace and NRTraceExt.raytrace stay as they are: the training captures and the
+// benchmark were made with them. What is different here:
+//   - no primary ray (it was traced and not used) and two outputs instead of eight: _OutDiff, _OutGloss (rgb = the light,
+//     a = the first bounce's hit distance, NR_HITT_MISS for the sky, 0 when no ray was cast). Same paths, same random numbers
+//   - lights that move are in a short list of their own (_DynStart, _DynCount), looked at from every point; the grid holds the
+//     lights that stay, so a moving light never rebuilds the grid
+//   - per light: shadows off or dimmed (Light.shadows, shadow dimmer), the shadow near distance (HDRP cuts casters closer to
+//     the light than this: a lamp inside its shade), cookies and IES profiles (a texture array; point lights: an octahedral map
+//     of the cube), one sun attenuation per directional light (already in its colour), the lamp's radius (HDRP softens the light
+//     close to it), diffuse or specular light switched off
+//   - HDRP's height fog dims the lights on their way to a surface (_Fog), as it does in HDRP's own direct light (not rectangle lights)
+// Per output pixel (one G-buffer pixel, at its centre, no jitter): one diffuse-lobe path and one glossy-lobe path from the
+// G-buffer surface, each divided by its colour (diffuse: albedo -> the cosine-weighted incoming light; glossy: the split-sum
+// directional albedo E_spec). Light of the analytic lights straight onto the G-buffer surface (the engine's own direct light)
+// is never included; emission of the first surface hit and the sky are.
+// Units: physical radiance x _Exposure.
 #pragma max_recursion_depth 1
 #include "NRTraceCommon.hlsl"
-#include "NRTraceExt.hlsl"
+#include "NRTraceLive.hlsl"
 
-struct NRLight
+struct NRLiveLight            // OpenRRIndirectPass.GpuLight
 {
-    float4 posType;     // xyz position, w type: 0 directional, 1 point, 2 spot, 3 rectangle (centre; color = luminance x
-                        // colour, w 1: range attenuation; spot.xy width, height; right, up: unit axes; fwdRange.w range)
-    float4 fwdRange;    // xyz forward (direction of travel), w range (<= 0: no range windowing)
-    float4 color;       // rgb: candela (punctual) or lux (directional), w: cos(angular radius) for directional
-    float4 spot;        // x angleScale, y angleOffset, z cookie (0/1), w asfloat(light layer mask)
-    float4 right;       // xyz right x cot(outer half angle) (cookie projection)
-    float4 up;          // xyz up x cot(outer half angle)
+    float4 posType;     // xyz position, w type: 0 directional, 1 point, 2 spot, 3 rectangle (centre)
+    float4 fwdRange;    // xyz forward (direction of travel), w range (0 for directional)
+    float4 color;       // rgb: candela (point, spot), lux (directional), luminance (rectangle) x colour;
+                        // w: directional: cos(angular radius); rectangle: 1 = range attenuation on
+    float4 spot;        // spot: x angle scale, y angle offset; point, spot: z 1 = no range attenuation (full light up to the range);
+                        // rectangle: x width, y height; w asfloat(light layer mask), 0 = the light is off
+    float4 right;       // xyz right (spot: x cot(outer half angle); directional with a cookie: / cookie size); w cookie slice + 1, 0 none
+    float4 up;          // xyz up (the same scales); w directional: 1 = the cookie repeats
+    float4 shadow;      // x shadow strength (0: no shadows), y near distance: casters closer to the light do not shadow; z the lamp's radius squared
+                        // (point, spot); w a sum of NRL_ values
 };
+
+#define NRL_NODIFFUSE 1u      // gives no diffuse light
+#define NRL_NOSPECULAR 2u     // gives no specular light
 
 RaytracingAccelerationStructure _Scene;
 Texture2D<float4> _GNormal;   // rgb encoded world normal (0..1), a device depth (reversed Z)
 Texture2D<float4> _GAlbedo;   // rgb diffuse colour, a smoothness
 Texture2D<float4> _GSpec;     // rgb specular colour
 TextureCubeArray<float4> _SkyTex;
-Texture2D<float4> _Cookie;
+Texture2DArray<float4> _Cookies;
 SamplerState s_linear_clamp_sampler;
-StructuredBuffer<NRLight> _Lights;     // global lights first (_GlobalLightCount: directional / no range), then local
+StructuredBuffer<NRLiveLight> _Lights; // [0, _GlobalLightCount): directional; then the grid's lights; then the moving ones
 StructuredBuffer<uint2> _CellRange;    // light grid: per cell (start, count) into _CellLights
-StructuredBuffer<uint> _CellLights;    // local light indices of each cell (every light whose range sphere touches it)
+StructuredBuffer<uint> _CellLights;    // light indices of each cell (every light whose range sphere touches it)
 float4 _GridMin;                       // xyz grid origin, w cell size
 int4 _GridDim;                         // xyz cells
 int _GlobalLightCount;
+int _DynStart, _DynCount;
 int _SecondaryMip;                     // texture mip read at the path vertices (payload.flags bits 8-11)
 
-RWTexture2D<float4> _OutDiffInd;
-RWTexture2D<float4> _OutDiffLe;
-RWTexture2D<float4> _OutGlossInd;
-RWTexture2D<float4> _OutGlossLe;
+RWTexture2D<float4> _OutDiff;
+RWTexture2D<float4> _OutGloss;
+// checks only (NRF_VALIDATE; 1 x 1 dummies otherwise): the analytic lights' direct light on the G-buffer surface
 RWTexture2D<float4> _OutDirect;
 RWTexture2D<float4> _OutDirectSpec;
-RWTexture2D<float4> _OutInfo;
-// 2026-11-27 (Open RR Task C): first-bounce hit distance per lobe for NRD (sum over samples; .w = sample count):
-// x diffuse, y specular. NRD 4.18 rules (README "Hit distance"): distance of the 1st bounce only (the camera -> G-buffer
-// segment is not included), not divided by any pdf, 0 for rays not cast (pointing into the surface) and for the lobe not
-// chosen with one path per pixel, NR_HITT_MISS (1e5, as NRD-Sample's INF) when the ray misses (sky)
-RWTexture2D<float4> _OutHitT;
 #define NR_HITT_MISS 1e5
 
 float4x4 _CamToWorld;
 float4x4 _InvProj;   // inverse of Camera.projectionMatrix (OpenGL style)
-static int gNanLight = -1;
-float4 _Cam;        // tan(half fov x), tan(half fov y), near, far
-float4 _Res;        // output w, h, G-buffer w, h
-float4 _SunAtten;   // rgb factor on directional lights (atmospheric attenuation of the physically based sky's sun)
+float4 _Cam;         // unused, unused, near, far
+float4 _Res;         // output w, h, G-buffer w, h
 float _Exposure;
 float _ClampLum;
 float _SkyEnabled;
-int _LightCount;
-int _MaxDepth;      // HDRP path tracer's maximum depth (segments, camera segment included)
+float4 _Fog;         // HDRP's height fog: x extinction per metre (0: none) up to the height y; above it thinner by 1 / e every z metres
+int _MaxDepth;       // maximum depth (segments, camera segment included)
 int _Seed;
-int _SampleIndex;   // 0 for the first sample of a run (writes info / AO); = _Seed when the run's seed offset is 0
-int _DebugMode;
-int _TraceFlags;          // 1: validation outputs (direct light on the G-buffer surface, primary ray every sample)
-                     // 2: light sampling (one local light per vertex, 1 shadow ray) instead of every light
-                     // 4: one path per pixel, diffuse or glossy chosen at random (as Cycles' 1 spp)
+int _TraceFlags;
 #define NRF_VALIDATE 1
-#define NRF_LIGHTSAMPLE 2
-#define NRF_ONEPATH 4
-#define NRF_NO_NEE 8        // timing only: no light sampling at the path vertices
-#define NRF_NO_SHADOW 16    // timing only: no shadow rays (visibility 1)
-#define NRF_RR 32           // Russian roulette before the 2nd and later bounces (unbiased, fewer rays)
-#define NRF_FILTER_GLOSSY 64  // Cycles' Filter Glossy = 1.0 (2026-11-27, Open RR Task C): minPdf = min over the bounces of
-                              // the sampled direction's pdf (from FLT_MAX); at each later hit, if minPdf < 1 the GGX alpha is
-                              // raised to max(alpha, sqrt(1 - minPdf) * 0.5) (intern/cycles/kernel/integrator/surface_shader.h,
-                              // shade_surface.h, bsdf_microfacet_blur). Never at the G-buffer surface; sharp lobes (pdf > 1)
-                              // are not blurred, so mirror -> mirror paths stay sharp
+#define NRF_EVERYLAYER 4        // the camera does not use light layers: every light lights everything
+#define NRF_LIGHTSAMPLE 2       // one local light per vertex (reservoir, 1 shadow ray) instead of every light
+#define NRF_RR 32               // Russian roulette before the 2nd and later bounces
+#define NRF_FILTER_GLOSSY 64    // Cycles' Filter Glossy = 1.0 (NRTrace.raytrace): the GGX alpha of later hits is raised to
+                                // max(alpha, sqrt(1 - minPdf) * 0.5) when the smallest pdf of the bounces so far is < 1
 
 // ------------------------------------------------------------------ BSDF (Lambert + GGX, height-correlated Smith)
 float3 FresnelSchlick(float3 f0, float c) { float t = pow(1.0 - saturate(c), 5.0); return f0 + (1.0 - f0) * t; }
@@ -107,7 +94,6 @@ float G1Smith(float NoV, float a2) { return 2.0 * NoV / (NoV + sqrt(a2 + (1.0 - 
 // solid-angle pdf of a direction sampled with SampleVNDF (Heitz 2018): D(h) G1(v) / (4 NoV)
 float PdfVNDF(float NoV, float NoH, float a2) { return DGGX(NoH, a2) * G1Smith(NoV, a2) / (4.0 * max(NoV, 1e-4)); }
 
-// NRF_FILTER_GLOSSY: GGX alpha after the Cycles blur for the path's minimum pdf so far
 float BlurAlpha(float a, float minPdf)
 {
     if ((_TraceFlags & NRF_FILTER_GLOSSY) == 0 || minPdf >= 1.0) return a;
@@ -124,7 +110,8 @@ float3 SpecBRDF(float3 n, float3 v, float3 l, float3 f0, float a)
     return DGGX(NoH, a2) * VisSmith(NoV, NoL, a2) * FresnelSchlick(f0, VoH);
 }
 
-// split-sum directional albedo of the GGX lobe (Karis' analytic fit)
+// split-sum directional albedo of the GGX lobe: the analytic fit of B. Karis, "Physically Based Shading on Mobile" (Epic Games, 2014), after
+// D. Lazarov; the article lets anyone use, change and distribute its code without attribution
 float3 EnvBRDFApprox(float3 f0, float perceptualRoughness, float NoV)
 {
     const float4 c0 = float4(-1, -0.0275, -0.572, 0.022);
@@ -135,6 +122,7 @@ float3 EnvBRDFApprox(float3 f0, float perceptualRoughness, float NoV)
     return f0 * AB.x + AB.y;
 }
 
+// Duff et al. 2017, Building an Orthonormal Basis, Revisited
 void Basis(float3 n, out float3 t, out float3 b)
 {
     float s = n.z >= 0 ? 1.0 : -1.0;
@@ -187,10 +175,7 @@ float3 SkyValue(float3 dir)
 
 float3 Visibility(float3 origin, float3 dir, float tmax, uint seed)
 {
-    if (_TraceFlags & NRF_NO_SHADOW) return 1;
-    if (!(tmax > 0)) return 1;              // NaN guard: nothing between (the light is within the ray offset)
-    // no direction guard here: every caller's direction has passed !(dot(n, wi) > 0), which is false for NaN.
-    // (an early "return 0" here changes the compiled code's rounding: 2026-12-16 bisection, results no longer bit-identical to NRTrace)
+    if (!(tmax > 0)) return 1;              // nothing between (the light is within the ray offset or its near distance); also NaN
     RayDesc r;
     r.Origin = origin; r.Direction = dir; r.TMin = 0.0; r.TMax = tmax;
     NRPayload p = NewPayload(seed, NR_RAY_SHADOW | (((uint)_SecondaryMip & 15u) << 8));
@@ -199,14 +184,44 @@ float3 Visibility(float3 origin, float3 dir, float tmax, uint seed)
     return p.hitT < 0 ? p.transmit : 0;
 }
 
-// unshadowed light of analytic light i at x (diffuse and specular parts); false if it cannot contribute
-bool EvalLight(int i, float3 x, float3 n, float3 ng, float3 v, float3 albedo, float3 f0, float a, uint layers, inout uint seed,
-               out float3 cd, out float3 cs, out float3 wi, out float dist)
+// the light's shadow on a point at distance dist along wi, from HDRP's settings of the light (shadow: NRLiveLight.shadow)
+float3 LightVisibility(float2 shadow, float3 origin, float3 wi, float dist, uint seed)
 {
-    cd = 0; cs = 0; wi = 0; dist = 0;
-    NRLight L = _Lights[i];
-    if ((asuint(L.spot.w) & layers) == 0) return false;   // HDRP light layers
+    if (!(shadow.x > 0)) return 1;
+    float3 vis = Visibility(origin, wi, dist - max(shadow.y, 4e-3), seed);
+    return shadow.x < 1.0 ? lerp(float3(1, 1, 1), vis, shadow.x) : vis;
+}
+
+// direction -> [0, 1]^2, octahedral (the point lights' cookie / IES slices; OpenRRHdrp.compute CookieCopy is the inverse)
+float2 CookieOct(float3 d)
+{
+    d /= max(abs(d.x) + abs(d.y) + abs(d.z), 1e-9);
+    float2 e = d.z >= 0 ? d.xy : (1.0 - abs(d.yx)) * float2(d.x >= 0 ? 1.0 : -1.0, d.y >= 0 ? 1.0 : -1.0);
+    return e * 0.5 + 0.5;
+}
+
+float3 CookieAt(float slot, float2 uv) { return _Cookies.SampleLevel(s_linear_clamp_sampler, float3(uv, slot - 1.0), 0).rgb; }
+
+// The part of a light that HDRP's height fog lets through on a straight way that starts at height y and climbs c metres per metre; len < 0: to
+// infinity. The fog along the way: as far as it runs below the fog's height, the full extinction; above it, the integral of the exponential.
+float FogLight(float y, float c, float len)
+{
+    if (!(_Fog.x > 0)) return 1;
+    const float slope = max(abs(c), 1e-3), low = c >= 0 || len < 0 ? y : y + c * len, high = low + slope * (len < 0 ? 1e7 : len);
+    const float full = clamp(_Fog.y - low, 0.0, high - low), from = max(low, _Fog.y) - _Fog.y, to = max(high, _Fog.y) - _Fog.y;
+    return exp(-_Fog.x * (full + _Fog.z * (exp(-from / _Fog.z) - exp(-to / _Fog.z))) / slope);
+}
+
+// unshadowed light of analytic light i at x (diffuse and specular parts, before FinishLight); false if it cannot contribute
+bool EvalLight(int i, float3 x, float3 n, float3 ng, float3 v, float3 albedo, float3 f0, float a, uint layers, inout uint seed,
+               out float3 cd, out float3 cs, out float3 wi, out float dist, out float2 shadow)
+{
+    cd = 0; cs = 0; wi = 0; dist = 0; shadow = 0;
+    NRLiveLight L = _Lights[i];
+    if ((asuint(L.spot.w) & layers) == 0) return false;   // HDRP light layers; a light that is off has none
+    shadow = L.shadow.xy;
     float3 E = L.color.rgb;
+    float cookie = L.right.w;
     if (L.posType.w < 0.5)
     {
         // directional: a cone of the sun's angular radius, sampled uniformly
@@ -216,7 +231,12 @@ bool EvalLight(int i, float3 x, float3 n, float3 ng, float3 v, float3 albedo, fl
         float3 c = -L.fwdRange.xyz, t, b; Basis(c, t, b);
         wi = normalize(t * (sinT * cos(phi)) + b * (sinT * sin(phi)) + c * cosT);
         dist = 1e6;
-        E *= _SunAtten.rgb;
+        if (cookie > 0.5)
+        {
+            float3 d = x - L.posType.xyz;
+            float2 uv = float2(dot(d, L.right.xyz), dot(d, L.up.xyz)) + 0.5;
+            E *= CookieAt(cookie, L.up.w > 0.5 ? frac(uv) : uv);
+        }
     }
     else if (L.posType.w > 2.5)
     {
@@ -225,7 +245,7 @@ bool EvalLight(int i, float3 x, float3 n, float3 ng, float3 v, float3 albedo, fl
         float hw = 0.5 * L.spot.x, hh = 0.5 * L.spot.y;
         float3 lc = c - x;
         if (!(dot(-lc, fwd) > 0)) return false;
-        float win = NRRectWindow(lc, rx, uy, hw, hh, L.fwdRange.w, L.color.w > 0.5);
+        float win = NRRectFade(lc, rx, uy, hw, hh, L.fwdRange.w, L.color.w > 0.5);
         if (!(win > 0)) return false;
         float u1 = NRRand(seed), u2 = NRRand(seed);
         float3 y; float g;
@@ -237,30 +257,40 @@ bool EvalLight(int i, float3 x, float3 n, float3 ng, float3 v, float3 albedo, fl
         wi = d / dist;
         if (!(dot(n, wi) > 0) || !(dot(ng, wi) > 0)) return false;
         E *= win * g;
+        if (cookie > 0.5)
+        {
+            float3 q = y - c;
+            E *= CookieAt(cookie, float2(0.5 - dot(q, rx) / (2.0 * hw), 0.5 + dot(q, uy) / (2.0 * hh)));
+        }
     }
     else
     {
         float3 d = L.posType.xyz - x;
         float d2 = dot(d, d);
-        if (L.fwdRange.w > 0 && d2 >= L.fwdRange.w * L.fwdRange.w) return false;   // outside the range
+        if (d2 >= L.fwdRange.w * L.fwdRange.w) return false;   // outside the range
         if (!(d2 > 1e-6)) return false;          // NaN guard (light at the point)
         dist = sqrt(d2);
         wi = d / dist;
         if (!(dot(n, wi) > 0) || !(dot(ng, wi) > 0)) return false;
-        // HDRP PunctualLightAttenuation: min(1/d, 100)^2 x window^2 x angle^2
+        // as HDRP: min(1 / d, 100)^2 x window^2 x angle^2 (the lamp's radius: FinishLight)
         float att = min(1.0 / dist, 100.0);
-        if (L.fwdRange.w > 0) att *= saturate(1.0 - (d2 / (L.fwdRange.w * L.fwdRange.w)) * (d2 / (L.fwdRange.w * L.fwdRange.w)));
+        if (L.spot.z < 0.5) att *= saturate(1.0 - (d2 / (L.fwdRange.w * L.fwdRange.w)) * (d2 / (L.fwdRange.w * L.fwdRange.w)));
         if (L.posType.w > 1.5)
         {
             att *= saturate(dot(-wi, L.fwdRange.xyz) * L.spot.x + L.spot.y);
             if (att <= 0) return false;
-            if (L.spot.z > 0)
+            if (cookie > 0.5)
             {
                 float3 ls = -d;   // light to sample
                 float z = dot(ls, L.fwdRange.xyz);
                 float2 cc = z > 0 ? float2(dot(ls, L.right.xyz), dot(ls, L.up.xyz)) / z : float2(2, 2);
-                E *= dot(cc, cc) <= 1.0 ? _Cookie.SampleLevel(s_linear_clamp_sampler, cc * 0.5 + 0.5, 0).rgb : 0;
+                E *= dot(cc, cc) <= 1.0 ? CookieAt(cookie, cc * 0.5 + 0.5) : 0;
             }
+        }
+        else if (cookie > 0.5)
+        {
+            float3 ls = -d;
+            E *= CookieAt(cookie, CookieOct(float3(dot(ls, L.right.xyz), dot(ls, L.up.xyz), dot(ls, L.fwdRange.xyz))));
         }
         E *= att * att;
     }
@@ -268,54 +298,75 @@ bool EvalLight(int i, float3 x, float3 n, float3 ng, float3 v, float3 albedo, fl
     if (!(NoL > 0) || !(dot(ng, wi) > 0) || !(max(E.r, max(E.g, E.b)) > 0)) return false;
     cd = E * albedo * (NoL / NR_PI);
     cs = E * SpecBRDF(n, v, wi, f0, a) * NoL;
-    if (NRBad3(cd + cs)) { gNanLight = i; return false; }
+    if (NRBad3(cd + cs)) return false;
     return max(max(cd.r, cd.g), cd.b) + max(max(cs.r, cs.g), cs.b) > 0;
 }
 
-// next-event estimation of the analytic lights at x; diffuse and specular separately.
-// Default: every light with a shadow ray each. NRF_LIGHTSAMPLE: directional lights each get their shadow ray; of the
-// local lights one is picked with probability proportional to its unshadowed contribution (weighted reservoir over all
-// lights, no rays) and gets the only shadow ray -> unbiased, weighted by sum / own.
+// What EvalLight leaves out, done only for the light whose shadow ray is cast and not for every candidate (it changes which light is picked how
+// often, not the mean): the lamp's radius (HDRP softens a light close to it), lights without diffuse or specular light, the fog on the way.
+void FinishLight(int i, float3 x, float3 wi, float dist, inout float3 cd, inout float3 cs)
+{
+    const float4 sh = _Lights[i].shadow;
+    const uint kind = (uint)sh.w;
+    if (kind & NRL_NODIFFUSE) cd = 0;
+    if (kind & NRL_NOSPECULAR) cs = 0;
+    float k = 1;
+    if (sh.z > 0) { const float soft = min(rsqrt(dist * dist + sh.z), 100.0) / min(1.0 / dist, 100.0); k = soft * soft; }
+    [branch]
+    if (_Fog.x > 0 && _Lights[i].posType.w < 2.5) k *= _Lights[i].posType.w < 0.5 ? FogLight(x.y, max(-_Lights[i].fwdRange.y, 1e-3), -1.0) : FogLight(x.y, wi.y, dist);
+    cd *= k;
+    cs *= k;
+}
+
+// next-event estimation of the analytic lights at x; diffuse and specular separately. NRF_LIGHTSAMPLE (always set by the pass):
+// directional lights each get their shadow ray; of the other lights one is picked with probability proportional to its unshadowed
+// contribution (a weighted reservoir, no rays) and gets the only shadow ray.
 void DirectLight(float3 x, float3 n, float3 ng, float3 v, float3 albedo, float3 f0, float a, uint layers, inout uint seed,
                  out float3 outDiff, out float3 outSpec)
 {
     outDiff = 0; outSpec = 0;
     float3 origin = x + ng * 2e-3;
     bool sampleOne = (_TraceFlags & NRF_LIGHTSAMPLE) != 0;
+    if (_TraceFlags & NRF_EVERYLAYER) layers = 0xffffffffu;
     float wSum = 0, wSel = 0, dSel = 0;
+    int iSel = 0;
+    float2 shSel = 0;
     float3 cdSel = 0, csSel = 0, wiSel = 0;
-    // global lights (directional): each its own shadow ray
     for (int g = 0; g < _GlobalLightCount; g++)
     {
-        float3 cd, cs, wi; float dist;
-        if (!EvalLight(g, x, n, ng, v, albedo, f0, a, layers, seed, cd, cs, wi, dist)) continue;
-        float3 vis = Visibility(origin, wi, dist - 4e-3, seed);
+        float3 cd, cs, wi; float dist; float2 sh;
+        if (!EvalLight(g, x, n, ng, v, albedo, f0, a, layers, seed, cd, cs, wi, dist, sh)) continue;
+        FinishLight(g, x, wi, dist, cd, cs);
+        float3 vis = LightVisibility(sh, origin, wi, dist, seed);
         outDiff += cd * vis;
         outSpec += cs * vis;
     }
-    // local lights: only those of x's grid cell (the cell holds every light whose range reaches it -> exact)
+    // local lights: those of x's grid cell (the cell holds every light whose range reaches it -> exact), then the moving ones
     int3 c = (int3)floor((x - _GridMin.xyz) / _GridMin.w);
-    if (any(c < 0) || any(c >= _GridDim.xyz)) return;
-    uint2 range = _CellRange[(c.z * _GridDim.y + c.y) * _GridDim.x + c.x];
-    for (uint k = 0; k < range.y; k++)
+    bool inGrid = !(any(c < 0) || any(c >= _GridDim.xyz));
+    uint2 range = inGrid ? _CellRange[(c.z * _GridDim.y + c.y) * _GridDim.x + c.x] : uint2(0, 0);
+    uint total = range.y + (uint)_DynCount;
+    for (uint k = 0; k < total; k++)
     {
-        int i = (int)_CellLights[range.x + k];
-        float3 cd, cs, wi; float dist;
-        if (!EvalLight(i, x, n, ng, v, albedo, f0, a, layers, seed, cd, cs, wi, dist)) continue;
+        int i = k < range.y ? (int)_CellLights[range.x + k] : _DynStart + (int)(k - range.y);
+        float3 cd, cs, wi; float dist; float2 sh;
+        if (!EvalLight(i, x, n, ng, v, albedo, f0, a, layers, seed, cd, cs, wi, dist, sh)) continue;
         if (!sampleOne)
         {
-            float3 vis = Visibility(origin, wi, dist - 4e-3, seed);
+            FinishLight(i, x, wi, dist, cd, cs);
+            float3 vis = LightVisibility(sh, origin, wi, dist, seed);
             outDiff += cd * vis;
             outSpec += cs * vis;
             continue;
         }
         float w = NRLum(cd + cs);
         wSum += w;
-        if (NRRand(seed) * wSum < w) { wSel = w; cdSel = cd; csSel = cs; wiSel = wi; dSel = dist; }
+        if (NRRand(seed) * wSum < w) { iSel = i; wSel = w; cdSel = cd; csSel = cs; wiSel = wi; dSel = dist; shSel = sh; }
     }
     if (wSel > 0)
     {
-        float3 vis = Visibility(origin, wiSel, dSel - 4e-3, seed) * (wSum / wSel);
+        FinishLight(iSel, x, wiSel, dSel, cdSel, csSel);
+        float3 vis = LightVisibility(shSel, origin, wiSel, dSel, seed) * (wSum / wSel);
         outDiff += cdSel * vis;
         outSpec += csSel * vis;
     }
@@ -331,8 +382,8 @@ void AddClamped(inout float3 acc, float3 value, float colLum, bool clampIt)
     acc += value;
 }
 
-// continue a path leaving the G-buffer surface along dir with (demodulated) throughput; splits what it finds into
-// le (first hit's emission / sky) and ind (later bounces)
+// continue a path leaving the G-buffer surface along dir with (demodulated) throughput.
+// le: the first hit's emission / the sky (not clamped); ind: everything after
 // minPdf: the smallest solid-angle pdf of the bounces so far (the G-buffer surface's sampled lobe), for NRF_FILTER_GLOSSY
 void TracePath(float3 origin, float3 dir, float3 throughput, float colLum, inout uint seed, inout float3 le, inout float3 ind,
                float minPdf, inout float hit1)
@@ -353,7 +404,7 @@ void TracePath(float3 origin, float3 dir, float3 throughput, float colLum, inout
         NRPayload p = NewPayload(seed, ((uint)_SecondaryMip & 15u) << 8);
         TraceRay(_Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, NR_MASK_VISIBLE, 0, 1, 0, r, p);
         seed = p.seed + 1u;
-        if (seg == 1) hit1 = p.hitT < 0 ? NR_HITT_MISS : p.hitT;   // the 1st bounce's hit distance, as is
+        if (seg == 1) hit1 = p.hitT < 0 ? NR_HITT_MISS : p.hitT;
         if (p.hitT < 0)
         {
             float3 sky = throughput * SkyValue(dir);
@@ -368,8 +419,7 @@ void TracePath(float3 origin, float3 dir, float3 throughput, float colLum, inout
         float a = BlurAlpha(Alpha(p.roughness), minPdf);      // = Alpha(p.roughness) without NRF_FILTER_GLOSSY
         float prEff = sqrt(a);                                // perceptual roughness of the (blurred) lobe
         float3 dd, ds;
-        dd = 0; ds = 0;
-        if ((_TraceFlags & NRF_NO_NEE) == 0) DirectLight(x, p.normal, p.geomNormal, v, p.albedo, p.f0, a, p.layers, seed, dd, ds);
+        DirectLight(x, p.normal, p.geomNormal, v, p.albedo, p.f0, a, p.layers, seed, dd, ds);
         AddClamped(ind, throughput * (dd + ds), colLum, true);
         // next direction: one lobe, chosen by its weight
         float NoV = max(dot(p.normal, v), 1e-4);
@@ -413,9 +463,9 @@ void RayGen()
     uint2 px = DispatchRaysIndex().xy;
     uint2 gpx = uint2(px.x * (uint)_Res.z / (uint)_Res.x, px.y * (uint)_Res.w / (uint)_Res.y);
     float dev = _GNormal[gpx].a;
-    if (dev <= 0) return;   // sky
+    if (dev <= 0) { _OutDiff[px] = 0; _OutGloss[px] = 0; return; }   // no geometry (sky)
 
-    // G-buffer surface: position from the device depth (reversed Z) along the pixel-centre ray
+    // G-buffer surface: position from the device depth (reversed Z) along the pixel-centre ray (_InvProj: also off-centre projections)
     float2 ndc = float2((gpx.x + 0.5) / _Res.z * 2.0 - 1.0, (gpx.y + 0.5) / _Res.w * 2.0 - 1.0);
     float4 vh = mul(_InvProj, float4(ndc, 1.0, 1.0));
     float3 dirC = normalize(vh.xyz / vh.w);
@@ -435,70 +485,32 @@ void RayGen()
 
     uint seed = NRHash(px.x * 1973u + px.y * 9277u + (uint)_Seed * 26699u) | 1u;
 
-    // check of the G-buffer position: depth of a primary ray traced through the same pixel
-    // primary ray through the same pixel: rendering layers and material AO of the surface, and a check of the
-    // G-buffer position (traced / G-buffer depth)
-    float aoPrimary = 1.0;
-    uint layersPrimary = 0xffffffffu;
-    bool validate = (_TraceFlags & NRF_VALIDATE) != 0;
-    NRPayload p0 = NewPayload(seed, 0);
-    if (validate || _SampleIndex == 0)
+    if (_TraceFlags & NRF_VALIDATE)
     {
+        // direct light of the analytic lights (checks of the light units against HDRP's own direct light); the surface's
+        // rendering layers come from a ray through the pixel
         RayDesc r0;
         r0.Origin = camPos; r0.Direction = dirW; r0.TMin = _Cam.z; r0.TMax = 1e6;
+        NRPayload p0 = NewPayload(seed, 0);
         TraceRay(_Scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, NR_MASK_VISIBLE, 0, 1, 0, r0, p0);
-        if (p0.hitT > 0) { aoPrimary = p0.pad0; layersPrimary = p0.layers; }
-    }
-    if (_SampleIndex == 0)
-    {
-        NRPayload p = p0;
-        float zTrace = p.hitT > 0 ? p.hitT * -dirC.z : -1;
-        _OutInfo[px] = float4(Espec, zTrace / zLin);
-    }
-    if (_DebugMode == 1)
-    {
-        _OutDirect[px] = float4(N, 1);
-        _OutDirectSpec[px] = float4(P, 1);
-        _OutDiffLe[px] = float4(dirW, 1);
-        _OutGlossLe[px] = float4(zLin, dev, vh.w, 1);
-        _OutDiffInd[px] = _GNormal[gpx];
-        _OutGlossInd[px] = float4(camPos, 1);
-        return;
+        float3 dd, ds;
+        DirectLight(P, N, Ng, V, albedo, f0, a, p0.hitT > 0 ? p0.layers : 0xffffffffu, seed, dd, ds);
+        _OutDirect[px] = float4(dd * _Exposure, p0.hitT > 0 ? p0.hitT * -dirC.z / zLin : -1);   // a: traced / G-buffer depth
+        _OutDirectSpec[px] = float4(ds * _Exposure, 1);
     }
 
-    // direct light of the analytic lights (check of units against HDRP's direct-light AOVs)
-    float3 dd = 0, ds = 0;
-    if (validate) DirectLight(P, N, Ng, V, albedo, f0, a, layersPrimary, seed, dd, ds);
-    // alpha of _OutDirect: the material AO at the primary hit (HDRP's path tracer scales the diffuse lobe by it)
-    _OutDirect[px] = float4(_OutDirect[px].rgb + dd * _Exposure, _SampleIndex == 0 ? aoPrimary : _OutDirect[px].a);
-    if (_SampleIndex == 0 && gNanLight >= 0) _OutInfo[px] = float4(-1, gNanLight, dot(N, V), _OutInfo[px].a);
-    _OutDirectSpec[px] += float4(ds * _Exposure, 1);
-
-    // NRF_ONEPATH: one path per pixel, the lobe picked with probability by its colour (diffuse: albedo, glossy: E_spec),
-    // the picked component divided by its probability, the other 0 (as Cycles' 1 spp). Otherwise one path per lobe.
-    bool onePath = (_TraceFlags & NRF_ONEPATH) != 0;
-    float wd = NRLum(albedo), wsp = NRLum(Espec);
-    float pDiff = onePath ? (wd + wsp > 0 ? wd / (wd + wsp) : 1.0) : 1.0;
-    float uLobe = onePath ? NRRand(seed) : 0.0;
-    bool doDiff = !onePath || uLobe < pDiff;
-    bool doGloss = !onePath || uLobe >= pDiff;
-
+    NRRand(seed);   // (NRTraceExt draws a number here for a lobe choice it does not use: with it, both tracers walk the same paths)
     // diffuse lobe: cosine sampling -> f cos / pdf / albedo = 1
-    // hitT (NRD): 0 unless the lobe's ray is cast; TracePath sets the 1st segment's distance (NR_HITT_MISS on a miss)
     float hitD = 0, hitS = 0;
     float3 le = 0, ind = 0;
-    if (doDiff)
     {
         float3 wi = CosineSample(N, NRRand(seed), NRRand(seed));
-        if (dot(wi, Ng) > 0)
-            TracePath(origin, wi, 1.0 / pDiff, NRLum(albedo), seed, le, ind, pDiff * max(dot(N, wi), 0.0) / NR_PI, hitD);
+        if (dot(wi, Ng) > 0) TracePath(origin, wi, 1.0, NRLum(albedo), seed, le, ind, max(dot(N, wi), 0.0) / NR_PI, hitD);
     }
-    _OutDiffLe[px] += float4(le * _Exposure, 1);
-    _OutDiffInd[px] += float4(ind * _Exposure, 1);
+    _OutDiff[px] = float4((le + ind) * _Exposure, hitD);
 
-    // glossy lobe: visible-normal sampling -> F G2/G1, demodulated by E_spec
+    // glossy lobe: visible-normal sampling -> F G2/G1, divided by E_spec
     le = 0; ind = 0;
-    if (doGloss)
     {
         float3 h = SampleVNDF(N, V, a, NRRand(seed), NRRand(seed));
         float3 wi = reflect(-V, h);
@@ -507,11 +519,9 @@ void RayGen()
         {
             float a2 = a * a;
             float w = VisSmith(NoV, NoL, a2) * 4.0 * NoL / G1Smith(NoV, a2) * NoV;
-            float3 tp = FresnelSchlick(f0, saturate(dot(V, h))) * w / max(Espec, 1e-4) / (onePath ? 1.0 - pDiff : 1.0);
-            TracePath(origin, wi, tp, NRLum(Espec), seed, le, ind, (onePath ? 1.0 - pDiff : 1.0) * PdfVNDF(NoV, saturate(dot(N, h)), a2), hitS);
+            float3 tp = FresnelSchlick(f0, saturate(dot(V, h))) * w / max(Espec, 1e-4);
+            TracePath(origin, wi, tp, NRLum(Espec), seed, le, ind, PdfVNDF(NoV, saturate(dot(N, h)), a2), hitS);
         }
     }
-    _OutGlossLe[px] += float4(le * _Exposure, 1);
-    _OutGlossInd[px] += float4(ind * _Exposure, 1);
-    _OutHitT[px] += float4(hitD, hitS, 0, 1);
+    _OutGloss[px] = float4((le + ind) * _Exposure, hitS);
 }

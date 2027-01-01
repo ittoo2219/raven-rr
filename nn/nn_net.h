@@ -25,8 +25,13 @@ struct Tile {
 
 enum TensorId { NET_X, A0, B1, B2, S1, C1, C2, S2, D1, D2, S3, E1, E2, E3, U1, U2, V1, V2, W1, W2, Z, NET_OUT, N_TENSORS };
 
+// the frame size these tables are made for (the levels below it, the tiles and the compiled kernels' names follow from it).
+// The passes take any size, the network only this one: the runners and the plugin refuse every other (2027-01-01; before,
+// a larger frame started without an error and gave a wrong picture)
+constexpr int NET_WIDTH = 640, NET_HEIGHT = 360;
+
 inline std::vector<TensorDef> NetTensors() {
-    const int H[5] = {360, 180, 90, 45, 23}, W[5] = {640, 320, 160, 80, 40};
+    const int H[5] = {NET_HEIGHT, 180, 90, 45, 23}, W[5] = {NET_WIDTH, 320, 160, 80, 40};
     return {
         {"x_in", 24, H[0], W[0], false}, {"A0", 8, H[0], W[0], false},
         {"B1", 16, H[1], W[1], false}, {"B2", 16, H[1], W[1], false}, {"S1", 16, H[1], W[1], false},
@@ -78,6 +83,12 @@ inline Tile DefaultTile(const LayerDef& L, const TensorDef& out, bool vulkan = f
     if (vulkan) return {16, 8, 2, 8, 16};                                        // 45 x 80 and 23 x 40 on Vulkan
     if (out.h == 45) return {8, 8, 1, 8, 16};
     return {8, 8, 1, 8, 16};                                                     // 23 x 40
+}
+
+// groupshared memory (bytes) of a layer's plain kernel (nn_conv.slang sIn, sW: two float4 planes each, for the input tile and
+// for the weights of one chunk of 8 input channels)
+inline int PlainSmem(const LayerDef& L, const Tile& t) {
+    return 32 * (((t.tw - 1) * L.stride + L.ks) * ((t.th - 1) * L.stride + L.ks) + t.coutg * L.ks * L.ks);
 }
 
 inline long long LayerMacs(const LayerDef& L, const TensorDef& out) {

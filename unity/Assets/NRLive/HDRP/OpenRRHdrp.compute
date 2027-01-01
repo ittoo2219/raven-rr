@@ -4,6 +4,14 @@
 #pragma kernel Pack
 #pragma kernel Stab
 #pragma kernel PrepIndirect
+#pragma kernel CookieCopy
+#pragma kernel TerrainBake
+
+// HDRP's G-buffer encodings (octahedral normal, packed values, sRGB approximation) are decoded with the functions of the
+// render pipeline package installed in the project.
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Packing.hlsl"
 
 #define OW 640
 #define OH 360
@@ -17,22 +25,16 @@ Texture2D<float> _GBDepth;
 RWTexture2D<float4> _GNormalW, _GAlbedoW, _GSpecW;
 RWTexture2D<float> _AovMetalW;
 
-float3 DecodeHdrpNormalWS(float3 pack888)
-{
-    uint3 i = (uint3)(saturate(pack888) * 255.5);
-    uint hi = i.z >> 4;
-    uint lo = i.z & 15u;
-    float2 oct = (float2)(i.xy | uint2(lo << 8, hi << 8)) / 4095.0;
-    float2 f = oct * 2.0 - 1.0;
-    float3 n = float3(f.x, f.y, 1.0 - (f.x < 0 ? -f.x : f.x) - (f.y < 0 ? -f.y : f.y));
-    float t = max(-n.z, 0.0);
-    n.xy += float2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
-    return normalize(n);
-}
+// 1: the project's light probe system is Adaptive Probe Volumes. HDRP then packs "has a lightmap" into the channel of the
+// material's ambient occlusion; read as it is, every occlusion value was at most 0.5 (0.1.0: half the diffuse indirect light).
+int _AoPacked;
 
-float3 FastSRGBToLinear3(float3 c)
+float MaterialAO(float v)
 {
-    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+    if (_AoPacked == 0) return saturate(v);
+    float f; uint hasLightmap;
+    UnpackFloatInt8bit(v, 2, f, hasLightmap);
+    return f;
 }
 
 [numthreads(8, 8, 1)]
@@ -55,7 +57,7 @@ void GBuf(uint3 id : SV_DispatchThreadID)
 
     if (hasGB)
     {
-        n01 = DecodeHdrpNormalWS(gb1.rgb) * 0.5 + 0.5;
+        n01 = UnpackNormalOctQuadEncode(Unpack888ToFloat2(gb1.rgb) * 2.0 - 1.0) * 0.5 + 0.5;
         smooth = saturate(1.0 - gb1.a);
         uint featureId = ((uint)round(saturate(gb2.a) * 255.0)) & 7u;
         if (featureId == 4u || featureId == 5u)
@@ -65,20 +67,20 @@ void GBuf(uint3 id : SV_DispatchThreadID)
             metal = (float)(packedB & 31u) / 31.0;
             diffuseColor = baseColor * (1.0 - metal);
             f0 = lerp(float3(0.04, 0.04, 0.04), baseColor, metal);
-            matAO = saturate(gb0.a);
+            matAO = MaterialAO(gb0.a);
         }
         else if (featureId >= 1u && featureId <= 3u)
         {
             diffuseColor = max(gb0.rgb, 0.0);
             metal = 0.0;
             f0 = float3(0.04, 0.04, 0.04);
-            matAO = saturate(gb2.r);
+            matAO = MaterialAO(gb2.r);
         }
         else
         {
             diffuseColor = max(gb0.rgb, 0.0);
-            f0 = FastSRGBToLinear3(saturate(gb2.rgb));
-            matAO = saturate(gb0.a);
+            f0 = FastSRGBToLinear(saturate(gb2.rgb));
+            matAO = MaterialAO(gb0.a);
             float3 df = abs(f0 - 0.04);
             float maxDf = max(df.r, max(df.g, df.b));
             if (maxDf < 0.004)
@@ -114,9 +116,7 @@ void GBuf(uint3 id : SV_DispatchThreadID)
 // ---- 2. Pack: 18 Open RR input planes at 640 x 360 (exact NRTrace.raytrace pixel mapping)
 Texture2D<float4> _GNormal, _GAlbedo;
 Texture2D<float> _AovMetal;
-Texture2D<float4> _TDiffInd, _TDiffLe, _TGlossInd, _TGlossLe;
-Texture2D<float4> _HdrpMV;
-int _UseHdrpMv;
+Texture2D<float4> _TDiff, _TGloss;   // NRTraceLive's outputs (rgb light, a hit distance)
 // Moving objects (2026-12-11, Claude; OpenRRObjectMotion.shader): xyz = the point's position at the previous frame in the
 // previous camera's space, w = its view depth now (0 where no moving object was drawn). Used where w matches the G-buffer's
 // depth (the moving object is the visible surface); elsewhere the camera's motion, as before. Match: 2e-4 z + 0.5 mm (on the objects'
@@ -128,6 +128,9 @@ RWStructuredBuffer<float> _Inp;
 float4x4 _W2C, _PrevFromCur;
 float4 _Cam;      // near, far, tan(fov_x / 2), tan(fov_y / 2)
 float4 _CamPrev;  // tan_x_prev, tan_y_prev, hasPrev, packClamp
+// Off-centre projections (physical camera with lens shift, custom matrices): xy = the shift of the view ray's slope now
+// (x / z = ndc x tan + shift), zw = the previous frame's shift / tan (the projection matrix's m02, m12). 0 for a centred camera.
+float4 _CamShift;
 // Exposure-relative cut (2026-12-11, Claude): x = on, y = cap in HDRP's pre-exposed (display) units, z = trace exposure.
 // With x on, the 1spp sum is cut where it would exceed y on screen (trace units * live / trace exposure), so the
 // cut follows HDRP's live exposure instead of a fixed physical brightness (the tracer's own clamp is then off).
@@ -158,8 +161,8 @@ void Pack(uint3 id : SV_DispatchThreadID)
     // Exact match to NRTrace.raytrace:381: gpx = (px.x * FW / OW, px.y * FH / OH)
     const uint2 gg = uint2((j * (uint)_FW) / OW, ((OH - 1 - i) * (uint)_FH) / OH);
 
-    precise float3 dl = max(_TDiffInd[tt].rgb + _TDiffLe[tt].rgb, 0);
-    precise float3 gl = max(_TGlossInd[tt].rgb + _TGlossLe[tt].rgb, 0);
+    precise float3 dl = max(_TDiff[tt].rgb, 0);
+    precise float3 gl = max(_TGloss[tt].rgb, 0);
     // Guard against NaN/Inf and hue-preserving firefly clamp on 1-spp diffuse/glossy indirect
     float packCap = _CamPrev.w > 0.0 ? _CamPrev.w : 25.0;
     const float liveExp = max(_ExposureTexture.Load(int3(0, 0, 0)).x, 1e-7);
@@ -192,30 +195,20 @@ void Pack(uint3 id : SV_DispatchThreadID)
     float2 mv = 0;
     if (_CamPrev.z > 0.5 && geo > 0.5)
     {
-        if (_UseHdrpMv != 0)
+        precise float u = (float)gg.x + 0.5;
+        precise float v = (float)_FH - 0.5 - (float)gg.y;
+        precise float3 pc = float3(((u / _FW * 2.0 - 1.0) * _Cam.z + _CamShift.x) * z, ((1.0 - v / _FH * 2.0) * _Cam.w + _CamShift.y) * z, -z);
+        precise float3 pp = mul(_PrevFromCur, float4(pc, 1.0)).xyz;
+        if (_UseObjMv != 0)
         {
-            float2 mvNdc = _HdrpMV[gg].xy;
-            // HDRP motion vector is curUV - prevUV (normalized 0..1); negate to get prev - cur in 640x360 top-down pixels
-            if (mvNdc.x < 1.5 && mvNdc.y < 1.5)
-                mv = float2(-mvNdc.x * OW, mvNdc.y * OH);
+            const float4 om = _ObjMv[gg];
+            if (om.w > 0.0 && abs(om.w - z) <= 2e-4 * z + 5e-4) pp = om.xyz;
         }
-        else
+        if (-pp.z > 1e-4)
         {
-            precise float u = (float)gg.x + 0.5;
-            precise float v = (float)_FH - 0.5 - (float)gg.y;
-            precise float3 pc = float3((u / _FW * 2.0 - 1.0) * _Cam.z * z, (1.0 - v / _FH * 2.0) * _Cam.w * z, -z);
-            precise float3 pp = mul(_PrevFromCur, float4(pc, 1.0)).xyz;
-            if (_UseObjMv != 0)
-            {
-                const float4 om = _ObjMv[gg];
-                if (om.w > 0.0 && abs(om.w - z) <= 2e-4 * z + 5e-4) pp = om.xyz;
-            }
-            if (-pp.z > 1e-4)
-            {
-                precise float pu = (pp.x / (-pp.z * _CamPrev.x) * 0.5 + 0.5) * _FW;
-                precise float pv = (0.5 - pp.y / (-pp.z * _CamPrev.y) * 0.5) * _FH;
-                mv = float2((pu - u) * ((float)OW / _FW), (pv - v) * ((float)OH / _FH));
-            }
+            precise float pu = ((pp.x / (-pp.z * _CamPrev.x) - _CamShift.z) * 0.5 + 0.5) * _FW;
+            precise float pv = (0.5 - (pp.y / (-pp.z * _CamPrev.y) - _CamShift.w) * 0.5) * _FH;
+            mv = float2((pu - u) * ((float)OW / _FW), (pv - v) * ((float)OH / _FH));
         }
     }
     if (any(isnan(mv) || isinf(mv))) mv = 0;
@@ -410,4 +403,59 @@ void PrepIndirect(uint3 id : SV_DispatchThreadID)
     }
     _LoDW[tt] = float4(max(ld, 0), geo);
     _LoSW[tt] = float4(max(ls, 0), geo);
+}
+
+// ---- 5. Light cookies and IES profiles for the tracer: one slice per (cookie, profile) pair, their product.
+// Spot, rectangle and directional lights: the 2D textures as they are. Point lights: cubes, stored as an octahedral map
+// (the inverse of CookieOct in NRTraceLive.raytrace).
+Texture2D<float4> _CookieA, _CookieB;
+TextureCube<float4> _CookieCubeA, _CookieCubeB;
+SamplerState s_trilinear_clamp_sampler;
+RWTexture2DArray<float4> _CookieOut;
+float4 _CookieP;   // slice, size, mip of A, mip of B
+int _CookieCube;
+
+[numthreads(8, 8, 1)]
+void CookieCopy(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_CookieP.yy)) return;
+    const float2 uv = (id.xy + 0.5) / _CookieP.y;
+    float3 c;
+    if (_CookieCube != 0)
+    {
+        const float2 e = uv * 2.0 - 1.0;
+        float3 d = float3(e, 1.0 - abs(e.x) - abs(e.y));
+        if (d.z < 0.0) d.xy = (1.0 - abs(d.yx)) * float2(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0);
+        d = normalize(d);
+        c = _CookieCubeA.SampleLevel(s_trilinear_clamp_sampler, d, _CookieP.z).rgb * _CookieCubeB.SampleLevel(s_trilinear_clamp_sampler, d, _CookieP.w).rgb;
+    }
+    else c = _CookieA.SampleLevel(s_trilinear_clamp_sampler, uv, _CookieP.z).rgb * _CookieB.SampleLevel(s_trilinear_clamp_sampler, uv, _CookieP.w).rgb;
+    _CookieOut[uint3(id.xy, (uint)_CookieP.x)] = float4(c, 1.0);
+}
+
+// ---- 6. Terrain colour for the tracer: the splat weights x the layers' textures (tiled, at the mip that fits the output texel),
+// four layers per dispatch, added up.
+Texture2D<float4> _TbSplat, _TbL0, _TbL1, _TbL2, _TbL3;
+SamplerState s_trilinear_repeat_sampler;
+RWTexture2D<float4> _TbOut;
+float4 _TbST0, _TbST1, _TbST2, _TbST3;      // tiling, offset (terrain uv -> layer uv)
+float4 _TbMin0, _TbMin1, _TbMin2, _TbMin3;  // the layers' colour remap: min rgb, mip
+float4 _TbMax0, _TbMax1, _TbMax2, _TbMax3;  // max rgb, 1 = layer used
+float4 _TbP;                                // size, 1 = first dispatch (overwrite)
+
+float3 TbLayer(Texture2D<float4> t, float2 uv, float4 st, float4 mn, float4 mx)
+{
+    return lerp(mn.rgb, mx.rgb, t.SampleLevel(s_trilinear_repeat_sampler, uv * st.xy + st.zw, mn.w).rgb) * mx.w;
+}
+
+[numthreads(8, 8, 1)]
+void TerrainBake(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)_TbP.xx)) return;
+    const float2 uv = (id.xy + 0.5) / _TbP.x;
+    const float4 w = _TbSplat.SampleLevel(s_trilinear_clamp_sampler, uv, 0);
+    float3 c = w.x * TbLayer(_TbL0, uv, _TbST0, _TbMin0, _TbMax0) + w.y * TbLayer(_TbL1, uv, _TbST1, _TbMin1, _TbMax1)
+             + w.z * TbLayer(_TbL2, uv, _TbST2, _TbMin2, _TbMax2) + w.w * TbLayer(_TbL3, uv, _TbST3, _TbMin3, _TbMax3);
+    if (_TbP.y < 0.5) c += _TbOut[id.xy].rgb;
+    _TbOut[id.xy] = float4(c, 1.0);
 }

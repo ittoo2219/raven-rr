@@ -5,8 +5,9 @@
 //
 // Memory (the 4-3 layout, PassesCore::Place): the arena is ONE committed buffer resource (default heap) and every buffer of
 // it (the two state regions, raw, the network's scratch, xin with guide / lightA in its memory, lightB, hv, work, stat) is a
-// view at an offset: structured UAVs in the passes' descriptor tables (one table of u0-u17 per frame parity), root UAVs at
-// GPU addresses for the network. Because the aliasing is inside one resource (no placed resources sharing a heap), no
+// view at an offset: structured UAVs in the passes' descriptor tables (one table of u0-u19 per frame parity; with --root-uav
+// root UAVs, as in the Unity plugin), root UAVs at GPU addresses for the network.
+// Because the aliasing is inside one resource (no placed resources sharing a heap), no
 // D3D12 aliasing barrier applies: the arena stays in the UAV state while the passes and the network run, and every
 // dispatch is followed by a global UAV barrier (as Vulkan's global memory barrier), which orders the reuse of its memory
 // across passes. The state of every resource is tracked and changed with explicit transitions (UAV <-> copy for the
@@ -17,9 +18,11 @@
 // --nn-alias its tensors live in the arena as with the 4-3 matrix-unit network on Vulkan (those alive at its first layer in
 // the previous state region after raw, the others first-fit in xin's memory).
 //
-//   pass_run_d3d12 [--check] [--loop [--loop-frames 64]] [--time 40] [--ref ref] [--scene 10048] [--frames 1,2]
-//                  [--variant prod|x32|dbg|dbg16] [--net plain] [--nn-alias] [--device WARP | 5070] [--allow-gpu]
-//                  [--debug [--gbv]] [--dxil <dir>] [--json out.json] [--stab [--dump-stab dir]]
+//   pass_run_d3d12 [--check] [--loop [--loop-frames 64]] [--reset-test 10] [--time 40] [--ref ref] [--scene 10048]
+//                  [--frames 1,2] [--variant auto|prod|x32|dbg|dbg16] [--net plain] [--nn-alias] [--root-uav]
+//                  [--device WARP | 5070 | auto] [--allow-gpu] [--debug [--gbv]] [--dxil <dir>] [--json out.json]
+//                  [--stab [--dump-stab dir]]   (the whole list and the exit codes: the usage text in Run)
+// --reset-test K (2027-01-01): flags 32 (drop the history) after K frames against a fresh start, bit for bit (pass_host.h)
 // --stab (2026-12-10, v1.1 plan 4-1): the display stabilizer p8_stab after P7 in the loop and the timing (passes.slang P8);
 // --dump-stab: the loop writes its per-frame inputs and output for the offline stabilizer check (not published) stabcheck (pass_host.h)
 // --debug: the D3D12 debug layer (it must load, else the run stops); its errors / warnings are counted after every
@@ -27,7 +30,7 @@
 //
 // Safety (the development log, not published Phase 4-1): the default device is WARP (the CPU implementation of D3D12); a GPU only with
 // --allow-gpu and a --device naming it ("5070" does not match "5070 Ti"), and the dbg variants on a GPU only with --debug.
-// A removed device is reported (with its reason) and the run stops.
+// A removed device is reported (with its reason) and the run stops (exit code 3).
 #include "d3d12_host.h"   // Dx, Passes, PlainNetDx (4-5: shared with the Unity plugin); pass_host.h
 
 #ifdef AGILITY_SDK_VERSION
@@ -37,8 +40,7 @@ extern "C" { __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\
 #endif
 
 // ---------------------------------------------------------------------------------------------------- main
-int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
+static int Run(int argc, char** argv) {
     std::string device = "WARP", variant = "x32", jsonOut, sceneOnly, framesArg = "1,2,3,16,17,64", netArg;
     fs::path dumpO, dumpStab;
     bool stab = false;
@@ -48,45 +50,49 @@ int main(int argc, char** argv) {
     fs::path ref = exeDir / "ref", dxil = exeDir / "dxil";
 #else
     fs::path ref = "ref";
-    fs::path dxil = fs::path(__FILE__).parent_path() / "_build" / "dxil";
+    fs::path dxil = fs::u8path(__FILE__).parent_path() / "_build" / "dxil";   // (UTF-8: /utf-8)
 #endif
     bool check = false, allowGpu = false, debug = false, gbv = false, loop = false, splitP2 = false, nnAlias = false, rootUav = false, probe = false, selfTest = true;
-    int timeSets = 0, timePer = 25, timeFrame = 2, loopFrames = 64;
-    std::string timeScene = "10048";
+    int timeSets = 0, timePer = 25, timeFrame = 2, loopFrames = 64, resetTest = 0;
+    std::string timeScene;   // "": pass_host.h DriveCfg
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+        auto val = [&] { return ArgValue(argc, argv, i); };
         if (a == "--check") check = true;
         else if (a == "--loop") loop = true;
-        else if (a == "--net") netArg = argv[++i];
-        else if (a == "--loop-frames") loopFrames = std::atoi(argv[++i]);
-        else if (a == "--ref") ref = argv[++i];
-        else if (a == "--scene") sceneOnly = argv[++i];
-        else if (a == "--frames") framesArg = argv[++i];
-        else if (a == "--dxil") dxil = argv[++i];
-        else if (a == "--variant") variant = argv[++i];
-        else if (a == "--device") device = argv[++i];
+        else if (a == "--net") netArg = val();
+        else if (a == "--loop-frames") loopFrames = std::atoi(val());
+        else if (a == "--reset-test") resetTest = std::atoi(val());   // 2027-01-01: flags 32 against a fresh start (pass_host.h)
+        else if (a == "--ref") ref = val();
+        else if (a == "--scene") sceneOnly = val();
+        else if (a == "--frames") framesArg = val();
+        else if (a == "--dxil") dxil = val();
+        else if (a == "--variant") variant = val();
+        else if (a == "--device") device = val();
         else if (a == "--allow-gpu") allowGpu = true;
         else if (a == "--probe") probe = true;   // print the adapter's capabilities and what auto would choose; run nothing
         else if (a == "--debug") debug = true;
         else if (a == "--gbv") gbv = true;
-        else if (a == "--time") timeSets = std::atoi(argv[++i]);
-        else if (a == "--time-per") timePer = std::atoi(argv[++i]);
+        else if (a == "--time") timeSets = std::atoi(val());
+        else if (a == "--time-per") timePer = std::atoi(val());
         else if (a == "--time-split-p2") splitP2 = true;
         else if (a == "--nn-alias") nnAlias = true;
-        else if (a == "--root-uav") rootUav = true;
-        else if (a == "--no-selftest") selfTest = false;   // 2026-12-18: skip the fp16 root UAV self-test (d3d12_host.h SelfTest16)   // 4-5: the passes' UAVs as root descriptors (no heap), as in the Unity plugin
-        else if (a == "--time-scene") timeScene = argv[++i];
-        else if (a == "--time-frame") timeFrame = std::atoi(argv[++i]);
-        else if (a == "--json") jsonOut = argv[++i];
-        else if (a == "--dump-o") dumpO = argv[++i];   // 4-6 M4: every loop frame's O and s (pass_host.h DriveCfg::dumpO)
+        else if (a == "--root-uav") rootUav = true;        // 4-5: the passes' UAVs as root descriptors (no heap), as in the Unity plugin
+        else if (a == "--no-selftest") selfTest = false;   // 2026-12-18: skip the fp16 root UAV self-test (d3d12_host.h SelfTest16)
+        else if (a == "--time-scene") timeScene = val();
+        else if (a == "--time-frame") timeFrame = std::atoi(val());
+        else if (a == "--json") jsonOut = val();
+        else if (a == "--dump-o") dumpO = val();   // 4-6 M4: every loop frame's O and s (pass_host.h DriveCfg::dumpO)
         else if (a == "--stab") stab = true;           // 2026-12-10: the display stabilizer p8_stab (DriveCfg::stab)
-        else if (a == "--dump-stab") dumpStab = argv[++i];   // its per-frame inputs and output for adaptive_spp stabcheck
+        else if (a == "--dump-stab") dumpStab = val();   // its per-frame inputs and output for adaptive_spp stabcheck
         else Die("unknown argument " + a);
     }
-    if (!check && !loop && timeSets <= 0 && !probe)
-        Die("usage: pass_run_d3d12 [--probe] [--check] [--loop [--loop-frames 64]] [--time SETS [--time-per 25] [--time-scene 10048] [--time-frame 2]] [--ref dir] "
-            "[--scene id] [--frames 1,2] [--dxil dir] [--variant auto|x32|prod|dbg|dbg16] [--net auto|plain [--nn-alias]] [--device auto|WARP|5070] [--allow-gpu] "
-            "[--debug [--gbv]] [--json out.json] [--dump-o dir] [--stab [--dump-stab dir]]");
+    std::printf("RAVEN RR %s, D3D12 runner\n", RAVEN_RR_RELEASE);
+    if (!check && !loop && timeSets <= 0 && !probe && resetTest <= 0)
+        Die(std::string("usage: pass_run_d3d12 [--probe] [--check [--frames 1,2]] [--loop [--loop-frames 64]] [--reset-test 10] "
+            "[--time SETS [--time-per 25] [--time-scene id] [--time-frame 2] [--time-split-p2]] [--ref dir] "
+            "[--scene id] [--dxil dir] [--variant auto|x32|prod|dbg|dbg16] [--net auto|plain [--nn-alias]] [--root-uav [--no-selftest]] "
+            "[--stab [--dump-stab dir]] [--device auto|WARP|5070] [--allow-gpu] [--debug [--gbv]] [--json out.json] [--dump-o dir]") + RC_HELP);
     if (netArg == "auto") netArg = "plain";   // release kit: D3D12 has only the plain network (no matrix units here yet)
     if (!netArg.empty() && netArg != "plain") Die("--net plain (D3D12 has no matrix-unit network here)");
     if (variant != "auto" && variant != "prod" && variant != "x32" && variant != "dbg" && variant != "dbg16") Die("--variant auto|prod|x32|dbg|dbg16 on D3D12");
@@ -143,7 +149,7 @@ int main(int argc, char** argv) {
         }
         if (!pick) Die("no hardware D3D12 adapter");
         if (!allowGpu && !probe) Die("refusing a GPU without --allow-gpu: new kernels run on WARP first");
-        if (variant.rfind("dbg", 0) == 0 && !debugOn) Die("the dbg variants on a GPU go with the debug layer (--debug; Phase 4-1 safety rules)");
+        if (variant.rfind("dbg", 0) == 0 && !debugOn) Die("the dbg variants on a GPU go with the debug layer (--debug)");
     } else {
         ComPtr<IDXGIAdapter1> a;
         std::wstring want(device.begin(), device.end());
@@ -159,7 +165,7 @@ int main(int argc, char** argv) {
         }
         if (!pick) Die("no D3D12 adapter matching " + device);
         if (!allowGpu && !probe) Die("refusing a GPU without --allow-gpu: new kernels run on WARP first");
-        if (variant.rfind("dbg", 0) == 0 && !debugOn) Die("the dbg variants on a GPU go with the debug layer (--debug; Phase 4-1 safety rules)");
+        if (variant.rfind("dbg", 0) == 0 && !debugOn) Die("the dbg variants on a GPU go with the debug layer (--debug)");
     }
     {   // the adapter as the report names it: vendor, device, driver (user-mode driver version)
         DXGI_ADAPTER_DESC1 d; pick->GetDesc1(&d);
@@ -196,22 +202,22 @@ int main(int argc, char** argv) {
 #endif
         return v.dev->CheckFeatureSupport(f, data, size);
     };
-    D3D12_FEATURE_DATA_SHADER_MODEL sm{(D3D_SHADER_MODEL)0x68};
-    CHECK(feature(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm));
+    // (2027-01-01) an older D3D12 runtime (Windows 10) does not know every query: what it cannot answer is not supported
+    const D3D_SHADER_MODEL sm = HighestShaderModel(feature);
     D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4{};
-    CHECK(feature(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof o4));
+    if (FAILED(feature(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof o4))) o4 = {};
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1{};
-    CHECK(feature(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof o1));
+    if (FAILED(feature(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof o1))) o1 = {};
     const std::string layersPath = debugOn ? layersModule() : "off";
-    if (sm.HighestShaderModel < (D3D_SHADER_MODEL)0x62) Die("shader model 6.2 needed");
+    if (!sm) Die("no D3D12 shader model 6.2 here (this GPU, its driver or this Windows version): RAVEN RR needs it");
     const bool variantAuto = variant == "auto";
     if (variant == "auto") {   // release kit: fp16 where 4-3 / 4-4 put it when the adapter has native 16-bit ops, else everything fp32
         variant = o4.Native16BitShaderOpsSupported ? "prod" : "x32";
         std::printf("variant: auto -> %s\n", variant.c_str());
     }
-    if ((variant == "prod" || variant == "dbg16") && !o4.Native16BitShaderOpsSupported) Die("native 16-bit shader ops needed (half): use --variant x32");
+    if ((variant == "prod" || variant == "dbg16") && !o4.Native16BitShaderOpsSupported) Die("no native 16-bit shader ops here, which " + variant + " needs: use --variant x32 (or auto)");
     std::printf("D3D12 device: %s, shader model %d.%d, native 16-bit %d, waves %u-%u; debug layer %s%s (%s)\n", v.name.c_str(),
-                (int)sm.HighestShaderModel >> 4, (int)sm.HighestShaderModel & 15, (int)o4.Native16BitShaderOpsSupported, o1.WaveLaneCountMin,
+                (int)sm >> 4, (int)sm & 15, (int)o4.Native16BitShaderOpsSupported, o1.WaveLaneCountMin,
                 o1.WaveLaneCountMax, debugOn ? "on" : "off", gbvOn ? " + GPU-based validation" : "", layersPath.c_str());
 #ifdef AGILITY_SDK_VERSION
     std::printf("D3D12 Agility SDK %d requested (D3D12\\ next to the exe)\n", AGILITY_SDK_VERSION);
@@ -241,7 +247,7 @@ int main(int argc, char** argv) {
     // ---------------------------------------------------------------- the runs (pass_host.h Drive)
     DriveCfg c;
     c.check = check; c.loop = loop; c.splitP2 = splitP2; c.nnAlias = nnAlias;
-    c.timeSets = timeSets; c.timePer = timePer; c.timeFrame = timeFrame; c.loopFrames = loopFrames;
+    c.timeSets = timeSets; c.timePer = timePer; c.timeFrame = timeFrame; c.loopFrames = loopFrames; c.resetTest = resetTest;
     c.timeScene = timeScene; c.netArg = netArg; c.variant = variant; c.jsonOut = jsonOut; c.sceneOnly = sceneOnly;
     c.frames = frames; c.ref = ref; c.dumpO = dumpO;
     c.stab = stab; c.dumpStab = dumpStab;
@@ -274,5 +280,11 @@ int main(int argc, char** argv) {
     const int rc = Drive<Dx, DBuf>(v, c, makePasses, makeNet);
     v.Drain();
     if (debugOn) std::printf("debug layer: %lld errors, %lld warnings (%lld info messages)\n", v.errors, v.warnings, v.infos);
-    return rc;
+    return rc == RC_OK && v.errors ? (int)RC_REPORTS : rc;
+}
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    try { return Run(argc, argv); }
+    catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return RC_CANNOT_RUN; }   // (e.g. a folder that does not exist)
 }

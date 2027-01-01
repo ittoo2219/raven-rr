@@ -1,29 +1,23 @@
-// NRTraceExt.hlsl (2026-12-16, Claude): what NRTraceExt.raytrace adds to the tracer (docs/P05_TRACER_PLAN.md, A).
-// NRTrace.raytrace / NRTraceCommon.hlsl are frozen (the Unity 4096spp bench was made with them); nothing here changes them.
-#ifndef NR_TRACE_EXT_HLSL
-#define NR_TRACE_EXT_HLSL
+// NRTraceLive.hlsl (2027-01-01, RAVEN RR 0.1.1): guards against NaN and infinity, and rectangle lights, for NRTraceLive.raytrace.
+#ifndef NR_TRACE_LIVE_HLSL
+#define NR_TRACE_LIVE_HLSL
 
-// NaN / Inf by the bits (docs/OPENRR_FAULT_SPOT179.md 4-5: isnan can be optimised away)
+// NaN / Inf by the bits (isnan can be optimised away)
 bool NRBad(float x) { return (asuint(x) & 0x7fffffffu) >= 0x7f800000u; }
 bool NRBad3(float3 v) { return NRBad(v.x) || NRBad(v.y) || NRBad(v.z); }
 // a ray direction that TraceRay may take: finite, not zero
 bool NRGoodDir(float3 d) { return !NRBad3(d) && dot(d, d) > 1e-12; }
 
-// HDRP rectangle lights: the window of HDRP's raster direct light (PillowWindowing + SmoothDistanceWindowing in
-// CommonLighting.hlsl): one factor per shaded point, from the squared distance to the closest point of the rectangle.
-// lc = light centre - shaded point. With range attenuation: (saturate(1 - (d2 / r^2)^2))^2; without: 1 inside the range, 0 outside
-// (HDRP's huge scale / bias, LightLoop's "solve f(x) = b - (a x)^2").
-float NRRectWindow(float3 lc, float3 rx, float3 uy, float hw, float hh, float range, bool rangeAtten)
+// The range of a rectangle light as HDRP fades it: one factor per shaded point, from the distance to the nearest point of the rectangle;
+// without the fade (range attenuation off) 1 inside the range and 0 outside. lc = the light's centre - the shaded point.
+float NRRectFade(float3 lc, float3 rx, float3 uy, float hw, float hh, float range, bool fade)
 {
-    float x = dot(lc, rx), y = dot(lc, uy);
-    float dx = max(0.0, abs(x) - hw), dy = max(0.0, abs(y) - hh);
-    float z2 = max(0.0, dot(lc, lc) - x * x - y * y);
-    float d2 = z2 + dx * dx + dy * dy;
-    float r2 = range * range;
-    if (!rangeAtten) return d2 < r2 ? 1.0 : 0.0;
-    float f = d2 / r2;
-    float w = saturate(1.0 - f * f);
-    return w * w;
+    const float2 near = clamp(-float2(dot(lc, rx), dot(lc, uy)), -float2(hw, hh), float2(hw, hh));   // from the centre, along rx and uy
+    const float3 way = lc + near.x * rx + near.y * uy;
+    const float t = dot(way, way) / (range * range);
+    if (!fade) return t < 1.0 ? 1.0 : 0.0;
+    const float s = saturate(1.0 - t * t);
+    return s * s;
 }
 
 // A point on the rectangle (corner s, edges ex, ey of lengths exl, eyl) seen from o, uniform in solid angle
@@ -71,9 +65,8 @@ bool NRSampleRect(float3 x, float3 c, float3 rx, float3 uy, float3 fwd, float hw
     y = 0; g = 0;
     float3 lc = c - x;
     float diag2 = 4.0 * (hw * hw + hh * hh);
-    // nearer than 1.5 diagonals: solid angle (1/d^2 varies across the light). 2026-12-16: was 4 diagonals; the station's 3.4 m
-    // strips then took the spherical-rectangle math for nearly every light-selection candidate (~60 % of the rectangles' extra trace
-    // time); 1.5 saved ~0.25 ms there with the same 1spp noise (the development log, not published, rect lights check 5)
+    // nearer than 1.5 diagonals: solid angle (1/d^2 varies across the light). Farther away the area is as good and cheaper (a scene with
+    // 480 rectangle lights: 0.25 ms less than with 4 diagonals, the same noise)
     if (dot(lc, lc) < 2.25 * diag2)
     {
         float S;

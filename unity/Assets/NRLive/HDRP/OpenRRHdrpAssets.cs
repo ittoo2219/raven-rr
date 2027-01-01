@@ -11,9 +11,8 @@ public class OpenRRHdrpAssets : ScriptableObject
     public ComputeShader compute;        // OpenRRHdrp.compute (G-buffer decode, Pack, Stab v3, PrepIndirect)
     public Shader composite;             // Hidden/OpenRR/HDRPComposite
     public Shader objectMotion;          // Hidden/OpenRR/ObjectMotion (moving objects' motion vectors)
-    public RayTracingShader trace;       // Assets/NRTrace/NRTrace.raytrace: the 1 spp tracer (the network's input)
-    public RayTracingShader traceExt;    // Assets/NRTrace/NRTraceExt.raytrace: the same + HDRP rectangle lights (used when the scene has one)
-    public Shader proxy;                 // Hidden/NR/TraceProxy (the tracer's hit shaders)
+    public RayTracingShader traceLive;   // Assets/NRTrace/NRTraceLive.raytrace: the 1 spp tracer (the network's input)
+    public Shader proxyLive;             // Hidden/NR/TraceProxyLive (the tracer's hit shaders)
 
     public const string ResourceName = "OpenRRHdrpAssets";
     public static string StreamingDir => Path.Combine(Application.streamingAssetsPath, "OpenRR");
